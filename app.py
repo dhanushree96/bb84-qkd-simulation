@@ -1,4 +1,5 @@
 import csv
+import hmac
 import io
 import math
 import random
@@ -19,6 +20,87 @@ st.set_page_config(
     layout="wide",
 )
 
+# Load configuration early so auth & simulation defaults are available
+config = load_config()
+sim_defaults = config.get("simulation", {})
+auth_defaults = config.get("auth", {})
+
+
+def get_valid_users() -> dict[str, str]:
+    users = {"alice": "bb84qkd", "admin": "quantum2026"}
+    if isinstance(auth_defaults, dict):
+        for u, p in auth_defaults.get("users", {}).items():
+            users[str(u).strip().lower()] = str(p)
+    try:
+        if "users" in st.secrets:
+            for u, p in st.secrets["users"].items():
+                users[str(u).strip().lower()] = str(p)
+    except Exception:
+        pass
+    return users
+
+
+def verify_credentials(username: str, password: str) -> bool:
+    clean_user = username.strip().lower()
+    users = get_valid_users()
+    expected = users.get(clean_user)
+    if expected is None:
+        return False
+    return hmac.compare_digest(password, expected)
+
+
+if "authenticated" not in st.session_state:
+    st.session_state.authenticated = False
+if "operator_name" not in st.session_state:
+    st.session_state.operator_name = ""
+
+
+def render_login_screen() -> None:
+    st.markdown(
+        """
+        <style>
+            [data-testid="stSidebar"] { display: none; }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    _, center_col, _ = st.columns([1.2, 1.6, 1.2])
+    with center_col:
+        st.title("BB84 QKD Operator Portal")
+        st.caption(
+            "Quantum Key Distribution Simulation Suite — Authenticate to access "
+            "channel controls, QBER sweeps, and encrypted transmission demos."
+        )
+
+        with st.form("login_form", clear_on_submit=False):
+            username = st.text_input("Operator ID", placeholder="e.g. alice")
+            password = st.text_input("Access Key", type="password", placeholder="••••••••")
+            submitted = st.form_submit_button("Sign In", type="primary", width="stretch")
+
+            if submitted:
+                if verify_credentials(username, password):
+                    st.session_state.authenticated = True
+                    st.session_state.operator_name = username.strip() or "Operator"
+                    st.rerun()
+                else:
+                    st.error("Invalid Operator ID or Access Key.")
+
+        st.divider()
+        if st.button("Quick Demo Access (Skip Credentials)", width="stretch"):
+            st.session_state.authenticated = True
+            st.session_state.operator_name = "Demo Presenter"
+            st.rerun()
+
+        st.caption("Default demo credentials: `alice` / `bb84qkd`")
+
+
+if not st.session_state.authenticated:
+    render_login_screen()
+    st.stop()
+
+
+# --- Authenticated Dashboard ---
 st.title("BB84 Quantum Key Distribution Dashboard")
 st.caption(
     "Interactive simulation with fiber-optic attenuation, depolarizing noise, "
@@ -52,12 +134,10 @@ def estimate_post_processing(
     remaining_after_sample = max(0, sifted_len - sample_bits)
 
     h2 = binary_entropy(min(max(qber, 0.0), 0.5))
-    # Classical error correction parity leakage (Cascade/LDPC overhead factor ~1.15)
     ec_leaked_bits = min(
         remaining_after_sample,
         int(math.ceil(remaining_after_sample * ec_efficiency * h2)),
     )
-    # Privacy amplification compression based on information leakage bound
     pa_compressed_bits = min(
         max(0, remaining_after_sample - ec_leaked_bits),
         int(math.ceil(remaining_after_sample * h2)),
@@ -229,16 +309,11 @@ def compute_eve_qber_sweep(
     return probs_pct, avg_qber_pct, abort_rate_pct
 
 
-# Load defaults from config.yaml
-config = load_config()
-sim_defaults = config.get("simulation", {})
-
 default_bits = int(sim_defaults.get("n_bits", 50))
 default_distance = float(sim_defaults.get("distance_km", 15.0))
 default_noise_pct = float(round(float(sim_defaults.get("p_error", 0.05)) * 100, 1))
 default_attenuation = float(sim_defaults.get("attenuation_db_per_km", 0.2))
 
-# Initialize session state for controls once
 state_defaults = {
     "n_bits": default_bits,
     "distance_km": default_distance,
@@ -286,6 +361,7 @@ def apply_preset(preset_name: str) -> None:
 
 
 # Sidebar controls
+st.sidebar.caption(f"Signed in as: **{st.session_state.operator_name}**")
 st.sidebar.header("Scenario Presets")
 p_col1, p_col2 = st.sidebar.columns(2)
 p_col1.button("Ideal Fiber", on_click=apply_preset, args=("ideal",), width="stretch")
@@ -357,6 +433,12 @@ seed_input = st.sidebar.number_input(
     key="seed_input",
 )
 st.sidebar.button("Re-run Simulation", type="primary", width="stretch")
+
+st.sidebar.divider()
+if st.sidebar.button("Logout", width="stretch"):
+    st.session_state.authenticated = False
+    st.session_state.operator_name = ""
+    st.rerun()
 
 if seed_input != 0:
     random.seed(int(seed_input))
@@ -443,7 +525,6 @@ with tab_sim:
 
     st.code(f"Final Shared Key: {key_display}", language="text")
 
-    # Step 5: Error Correction & Privacy Amplification Yield Estimates
     st.divider()
     st.subheader("Error Correction & Privacy Amplification Yield Estimate")
     pp_col1, pp_col2, pp_col3, pp_col4 = st.columns(4)

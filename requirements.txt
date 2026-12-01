@@ -1,0 +1,5 @@
+streamlit>=1.35.0
+plotly>=5.20.0
+qiskit>=1.0.0
+qiskit-aer>=0.14.0
+PyYAML>=6.0
