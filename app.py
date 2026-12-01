@@ -1,3 +1,5 @@
+import csv
+import io
 import random
 import plotly.graph_objects as go
 import streamlit as st
@@ -27,74 +29,126 @@ sim_defaults = config.get("simulation", {})
 
 default_bits = int(sim_defaults.get("n_bits", 50))
 default_distance = float(sim_defaults.get("distance_km", 15.0))
-default_noise = float(sim_defaults.get("p_error", 0.05))
+default_noise_pct = float(round(float(sim_defaults.get("p_error", 0.05)) * 100, 1))
 default_attenuation = float(sim_defaults.get("attenuation_db_per_km", 0.2))
 
+# Initialize session state for controls once
+state_defaults = {
+    "n_bits": default_bits,
+    "distance_km": default_distance,
+    "p_error_pct": default_noise_pct,
+    "attenuation": default_attenuation,
+    "eve_enabled": False,
+    "eavesdrop_prob_pct": 0,
+    "qber_threshold_pct": 15.0,
+    "seed_input": 0,
+}
+for key, val in state_defaults.items():
+    if key not in st.session_state:
+        st.session_state[key] = val
+
+
+def apply_preset(preset_name: str) -> None:
+    if preset_name == "ideal":
+        st.session_state.n_bits = 100
+        st.session_state.distance_km = 5.0
+        st.session_state.p_error_pct = 0.5
+        st.session_state.attenuation = 0.20
+        st.session_state.eve_enabled = False
+        st.session_state.eavesdrop_prob_pct = 0
+    elif preset_name == "long_haul":
+        st.session_state.n_bits = 200
+        st.session_state.distance_km = 80.0
+        st.session_state.p_error_pct = 2.0
+        st.session_state.attenuation = 0.25
+        st.session_state.eve_enabled = False
+        st.session_state.eavesdrop_prob_pct = 0
+    elif preset_name == "noisy":
+        st.session_state.n_bits = 150
+        st.session_state.distance_km = 25.0
+        st.session_state.p_error_pct = 12.0
+        st.session_state.attenuation = 0.20
+        st.session_state.eve_enabled = False
+        st.session_state.eavesdrop_prob_pct = 0
+    elif preset_name == "eve_attack":
+        st.session_state.n_bits = 120
+        st.session_state.distance_km = 15.0
+        st.session_state.p_error_pct = 2.0
+        st.session_state.attenuation = 0.20
+        st.session_state.eve_enabled = True
+        st.session_state.eavesdrop_prob_pct = 100
+
+
 # Sidebar controls
+st.sidebar.header("Scenario Presets")
+p_col1, p_col2 = st.sidebar.columns(2)
+p_col1.button("Ideal Fiber", on_click=apply_preset, args=("ideal",), width="stretch")
+p_col2.button("Long-Haul Loss", on_click=apply_preset, args=("long_haul",), width="stretch")
+p_col3, p_col4 = st.sidebar.columns(2)
+p_col3.button("Noisy Channel", on_click=apply_preset, args=("noisy",), width="stretch")
+p_col4.button("Eve Attack", on_click=apply_preset, args=("eve_attack",), width="stretch")
+
+st.sidebar.divider()
 st.sidebar.header("Simulation Controls")
 n_bits = st.sidebar.slider(
     "Transmitted Qubits (N)",
     min_value=20,
     max_value=500,
-    value=default_bits,
     step=10,
+    key="n_bits",
 )
 distance_km = st.sidebar.slider(
     "Fiber Distance (km)",
     min_value=0.0,
     max_value=150.0,
-    value=default_distance,
     step=5.0,
+    key="distance_km",
 )
-p_error = (
-    st.sidebar.slider(
-        "Depolarizing Error Rate (%)",
-        min_value=0.0,
-        max_value=25.0,
-        value=round(default_noise * 100, 1),
-        step=0.5,
-    )
-    / 100.0
+p_error_pct = st.sidebar.slider(
+    "Depolarizing Error Rate (%)",
+    min_value=0.0,
+    max_value=25.0,
+    step=0.5,
+    key="p_error_pct",
 )
+p_error = p_error_pct / 100.0
+
 attenuation = st.sidebar.slider(
     "Fiber Attenuation (dB/km)",
     min_value=0.05,
     max_value=0.50,
-    value=default_attenuation,
     step=0.05,
+    key="attenuation",
 )
 
 st.sidebar.divider()
 st.sidebar.subheader("Eavesdropper (Eve)")
-eve_enabled = st.sidebar.toggle("Enable Eve (Intercept-Resend)", value=False)
-eavesdrop_prob = (
-    st.sidebar.slider(
-        "Eve Interception Probability (%)",
-        min_value=0,
-        max_value=100,
-        value=100 if eve_enabled else 0,
-        step=5,
-        disabled=not eve_enabled,
-    )
-    / 100.0
+eve_enabled = st.sidebar.toggle("Enable Eve (Intercept-Resend)", key="eve_enabled")
+eavesdrop_prob_pct = st.sidebar.slider(
+    "Eve Interception Probability (%)",
+    min_value=0,
+    max_value=100,
+    step=5,
+    disabled=not eve_enabled,
+    key="eavesdrop_prob_pct",
 )
+eavesdrop_prob = (eavesdrop_prob_pct / 100.0) if eve_enabled else 0.0
 
-qber_threshold = (
-    st.sidebar.slider(
-        "Abort QBER Threshold (%)",
-        min_value=5.0,
-        max_value=30.0,
-        value=15.0,
-        step=1.0,
-    )
-    / 100.0
+qber_threshold_pct = st.sidebar.slider(
+    "Abort QBER Threshold (%)",
+    min_value=5.0,
+    max_value=30.0,
+    step=1.0,
+    key="qber_threshold_pct",
 )
+qber_threshold = qber_threshold_pct / 100.0
+
 seed_input = st.sidebar.number_input(
     "Random Seed (0 for fresh random)",
     min_value=0,
     max_value=999999,
-    value=0,
     step=1,
+    key="seed_input",
 )
 st.sidebar.button("Re-run Simulation", type="primary", width="stretch")
 
@@ -217,7 +271,7 @@ with right_chart:
     )
     st.plotly_chart(fig_funnel, width="stretch")
 
-# Bit-by-bit inspection table
+# Bit-by-bit inspection table + CSV export
 with st.expander("Inspect Bit-by-Bit Transmission Log", expanded=False):
     matched_set = set(matched_indices)
     rows = []
@@ -244,3 +298,16 @@ with st.expander("Inspect Bit-by-Bit Transmission Log", expanded=False):
         )
 
     st.dataframe(rows, width="stretch", hide_index=True)
+
+    csv_buffer = io.StringIO()
+    if rows:
+        writer = csv.DictWriter(csv_buffer, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    st.download_button(
+        label="Download Bit-by-Bit Log (CSV)",
+        data=csv_buffer.getvalue(),
+        file_name=f"bb84_log_{int(distance_km)}km_eve_{int(eve_enabled)}.csv",
+        mime="text/csv",
+    )
