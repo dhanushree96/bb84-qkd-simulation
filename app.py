@@ -1,5 +1,6 @@
 import csv
 import io
+import math
 import random
 import warnings
 import plotly.graph_objects as go
@@ -23,6 +24,60 @@ st.caption(
     "Interactive simulation with fiber-optic attenuation, depolarizing noise, "
     "intercept-resend eavesdropping, sifting, and QBER analysis."
 )
+
+
+def binary_entropy(p: float) -> float:
+    if p <= 0.0 or p >= 1.0:
+        return 0.0
+    return -(p * math.log2(p) + (1.0 - p) * math.log2(1.0 - p))
+
+
+def estimate_post_processing(
+    sifted_len: int,
+    qber: float,
+    aborted: bool,
+    ec_efficiency: float = 1.15,
+    sample_fraction: float = 0.20,
+) -> dict:
+    if sifted_len <= 0:
+        return {
+            "sample_bits": 0,
+            "ec_leaked_bits": 0,
+            "pa_compressed_bits": 0,
+            "est_secret_bits": 0,
+            "yield_pct": 0.0,
+        }
+
+    sample_bits = min(sifted_len, max(1, int(round(sifted_len * sample_fraction))))
+    remaining_after_sample = max(0, sifted_len - sample_bits)
+
+    h2 = binary_entropy(min(max(qber, 0.0), 0.5))
+    # Classical error correction parity leakage (Cascade/LDPC overhead factor ~1.15)
+    ec_leaked_bits = min(
+        remaining_after_sample,
+        int(math.ceil(remaining_after_sample * ec_efficiency * h2)),
+    )
+    # Privacy amplification compression based on information leakage bound
+    pa_compressed_bits = min(
+        max(0, remaining_after_sample - ec_leaked_bits),
+        int(math.ceil(remaining_after_sample * h2)),
+    )
+
+    if aborted or qber >= 0.25:
+        est_secret_bits = 0
+    else:
+        est_secret_bits = max(
+            0, remaining_after_sample - ec_leaked_bits - pa_compressed_bits
+        )
+
+    yield_pct = (est_secret_bits / sifted_len) * 100.0 if sifted_len else 0.0
+    return {
+        "sample_bits": sample_bits,
+        "ec_leaked_bits": ec_leaked_bits,
+        "pa_compressed_bits": pa_compressed_bits,
+        "est_secret_bits": est_secret_bits,
+        "yield_pct": yield_pct,
+    }
 
 
 def render_plotly_clean(fig: go.Figure) -> None:
@@ -332,6 +387,12 @@ survival_pct = (survived_count / n_bits) * 100 if n_bits else 0.0
 final_key = report["final_key"]
 key_display = "".join(map(str, final_key)) if final_key else "[ABORTED]"
 
+post_proc = estimate_post_processing(
+    sifted_len=report["sifted_length"],
+    qber=report["qber"],
+    aborted=report["eavesdropping_suspected"],
+)
+
 matched_set = set(matched_indices)
 rows = []
 for i in range(n_bits):
@@ -381,6 +442,23 @@ with tab_sim:
     col5.metric("Eve Suspected", "Yes" if report["eavesdropping_suspected"] else "No")
 
     st.code(f"Final Shared Key: {key_display}", language="text")
+
+    # Step 5: Error Correction & Privacy Amplification Yield Estimates
+    st.divider()
+    st.subheader("Error Correction & Privacy Amplification Yield Estimate")
+    pp_col1, pp_col2, pp_col3, pp_col4 = st.columns(4)
+    pp_col1.metric("QBER Sample Bits (~20%)", f"{post_proc['sample_bits']}")
+    pp_col2.metric("Error Correction Overhead", f"{post_proc['ec_leaked_bits']} bits")
+    pp_col3.metric("Privacy Amplification", f"{post_proc['pa_compressed_bits']} bits")
+    pp_col4.metric(
+        "Est. Secret Key Bits",
+        f"{post_proc['est_secret_bits']}",
+        f"{post_proc['yield_pct']:.1f}% of sifted",
+    )
+    st.caption(
+        "Estimated using binary entropy h₂(Q) with 1.15× error-correction reconciliation overhead "
+        "and privacy amplification compression across the remaining sifted bits."
+    )
 
     st.divider()
     st.subheader("Live Message Encryption & Decryption Demo")
