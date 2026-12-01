@@ -23,6 +23,40 @@ st.caption(
     "intercept-resend eavesdropping, sifting, and QBER analysis."
 )
 
+
+def text_to_bits(text: str) -> list[int]:
+    bits: list[int] = []
+    for byte in text.encode("utf-8"):
+        for shift in range(7, -1, -1):
+            bits.append((byte >> shift) & 1)
+    return bits
+
+
+def bits_to_text(bits: list[int]) -> str:
+    usable_len = (len(bits) // 8) * 8
+    byte_values = bytearray()
+    for i in range(0, usable_len, 8):
+        val = 0
+        for b in bits[i : i + 8]:
+            val = (val << 1) | int(b)
+        byte_values.append(val)
+    return byte_values.decode("utf-8", errors="replace")
+
+
+def xor_encrypt_decrypt(text: str, key_bits: list[int]) -> tuple[list[int], str, str]:
+    plain_bits = text_to_bits(text)
+    if not plain_bits or not key_bits:
+        return [], "", ""
+    key_stream = [key_bits[i % len(key_bits)] for i in range(len(plain_bits))]
+    cipher_bits = [p ^ k for p, k in zip(plain_bits, key_stream)]
+    recovered_bits = [c ^ k for c, k in zip(cipher_bits, key_stream)]
+
+    cipher_bit_str = "".join(map(str, cipher_bits))
+    cipher_hex = f"{int(cipher_bit_str, 2):0{(len(cipher_bit_str) + 3) // 4}x}" if cipher_bit_str else ""
+    recovered_text = bits_to_text(recovered_bits)
+    return cipher_bits, cipher_hex, recovered_text
+
+
 # Load defaults from config.yaml
 config = load_config()
 sim_defaults = config.get("simulation", {})
@@ -213,8 +247,33 @@ col3.metric("Bit Mismatches", f"{report['mismatches']}")
 col4.metric("Measured QBER", f"{report['qber'] * 100:.2f}%")
 col5.metric("Eve Suspected", "Yes" if report["eavesdropping_suspected"] else "No")
 
-key_display = "".join(map(str, report["final_key"])) if report["final_key"] else "[ABORTED]"
+final_key = report["final_key"]
+key_display = "".join(map(str, final_key)) if final_key else "[ABORTED]"
 st.code(f"Final Shared Key: {key_display}", language="text")
+
+# Step 2: Live Message Encryption & Decryption Demo
+st.divider()
+st.subheader("Live Message Encryption & Decryption Demo")
+
+if report["eavesdropping_suspected"] or not final_key:
+    st.warning(
+        "Encryption is locked because the BB84 key was aborted or no safe key bits were produced. "
+        "Lower the noise/eavesdropping or click 'Ideal Fiber' to establish a valid key."
+    )
+else:
+    secret_msg = st.text_input(
+        "Enter a message to encrypt with the BB84 key",
+        value="Quantum safe communication from Chennai!",
+    )
+    cipher_bits, cipher_hex, recovered_msg = xor_encrypt_decrypt(secret_msg, final_key)
+
+    enc_col, dec_col = st.columns(2)
+    with enc_col:
+        st.caption(f"Encrypted Output ({len(cipher_bits)} bits, XORed with {len(final_key)}-bit key)")
+        st.code(f"Hex:  {cipher_hex}\nBits: {''.join(map(str, cipher_bits))}", language="text")
+    with dec_col:
+        st.caption("Bob's Decrypted Plaintext")
+        st.code(recovered_msg if recovered_msg else "[Enter text above]", language="text")
 
 # Visual analytics: Survival curve & Pipeline funnel
 left_chart, right_chart = st.columns(2)
@@ -252,7 +311,7 @@ with right_chart:
         n_bits,
         survived_count,
         report["sifted_length"],
-        len(report["final_key"]),
+        len(final_key),
     ]
 
     fig_funnel = go.Figure(
