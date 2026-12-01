@@ -1,6 +1,7 @@
 import csv
 import io
 import random
+import warnings
 import plotly.graph_objects as go
 import streamlit as st
 
@@ -22,6 +23,12 @@ st.caption(
     "Interactive simulation with fiber-optic attenuation, depolarizing noise, "
     "intercept-resend eavesdropping, sifting, and QBER analysis."
 )
+
+
+def render_plotly_clean(fig: go.Figure) -> None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        st.plotly_chart(fig, width="stretch")
 
 
 def text_to_bits(text: str) -> list[int]:
@@ -55,6 +62,113 @@ def xor_encrypt_decrypt(text: str, key_bits: list[int]) -> tuple[list[int], str,
     cipher_hex = f"{int(cipher_bit_str, 2):0{(len(cipher_bit_str) + 3) // 4}x}" if cipher_bit_str else ""
     recovered_text = bits_to_text(recovered_bits)
     return cipher_bits, cipher_hex, recovered_text
+
+
+def run_single_trial(
+    n_bits: int,
+    distance_km: float,
+    p_error: float,
+    attenuation: float,
+    eve_enabled: bool,
+    eavesdrop_prob: float,
+    qber_threshold: float,
+) -> dict:
+    alice_bits = [random.randint(0, 1) for _ in range(n_bits)]
+    alice_bases = [random.choice(["Z", "X"]) for _ in range(n_bits)]
+    alice_circuits = encode_message(alice_bits, alice_bases)
+
+    surviving_circuits, transmission_status, noise_model = apply_channel_noise(
+        alice_circuits,
+        p_error=p_error,
+        distance_km=distance_km,
+        attenuation_db_per_km=attenuation,
+    )
+
+    if eve_enabled and eavesdrop_prob > 0:
+        channel_circuits, eve_bases, eve_bits = intercept_and_resend(
+            surviving_circuits,
+            transmission_status,
+            eavesdrop_prob=eavesdrop_prob,
+        )
+    else:
+        channel_circuits = surviving_circuits
+        eve_bases = [None] * n_bits
+        eve_bits = [None] * n_bits
+
+    bob_bases, bob_results = measure_message(
+        channel_circuits,
+        transmission_status,
+        noise_model=noise_model,
+    )
+
+    sifted_alice, sifted_bob, matched_indices = sift_keys(
+        alice_bits, alice_bases, bob_bases, bob_results
+    )
+
+    report = analyze_qber(sifted_alice, sifted_bob, qber_threshold=qber_threshold)
+
+    return {
+        "alice_bits": alice_bits,
+        "alice_bases": alice_bases,
+        "transmission_status": transmission_status,
+        "eve_bases": eve_bases,
+        "eve_bits": eve_bits,
+        "bob_bases": bob_bases,
+        "bob_results": bob_results,
+        "matched_indices": matched_indices,
+        "report": report,
+    }
+
+
+@st.cache_data(show_spinner=False)
+def compute_eve_qber_sweep(
+    n_bits: int,
+    distance_km: float,
+    p_error: float,
+    attenuation: float,
+    qber_threshold: float,
+    trials_per_point: int,
+    base_seed: int,
+) -> tuple[list[int], list[float], list[float]]:
+    rng = random.Random(base_seed if base_seed != 0 else 42)
+    probs_pct = list(range(0, 105, 10))
+    avg_qber_pct: list[float] = []
+    abort_rate_pct: list[float] = []
+
+    for prob_pct in probs_pct:
+        p_eve = prob_pct / 100.0
+        qber_samples: list[float] = []
+        aborts = 0
+
+        for _ in range(trials_per_point):
+            # Isolate trial randomness deterministically per sweep call
+            trial_seed = rng.randint(1, 10**9)
+            prev_state = random.getstate()
+            random.seed(trial_seed)
+            try:
+                trial_out = run_single_trial(
+                    n_bits=n_bits,
+                    distance_km=distance_km,
+                    p_error=p_error,
+                    attenuation=attenuation,
+                    eve_enabled=p_eve > 0,
+                    eavesdrop_prob=p_eve,
+                    qber_threshold=qber_threshold,
+                )
+            finally:
+                random.setstate(prev_state)
+
+            rep = trial_out["report"]
+            if rep["sifted_length"] > 0:
+                qber_samples.append(rep["qber"] * 100.0)
+            if rep["eavesdropping_suspected"]:
+                aborts += 1
+
+        mean_qber = (sum(qber_samples) / len(qber_samples)) if qber_samples else 0.0
+        avg_qber_pct.append(round(mean_qber, 2))
+        abort_rate_pct.append(round((aborts / trials_per_point) * 100.0, 1))
+
+    return probs_pct, avg_qber_pct, abort_rate_pct
 
 
 # Load defaults from config.yaml
@@ -189,40 +303,26 @@ st.sidebar.button("Re-run Simulation", type="primary", width="stretch")
 if seed_input != 0:
     random.seed(int(seed_input))
 
-# Run BB84 pipeline
-alice_bits = [random.randint(0, 1) for _ in range(n_bits)]
-alice_bases = [random.choice(["Z", "X"]) for _ in range(n_bits)]
-alice_circuits = encode_message(alice_bits, alice_bases)
-
-surviving_circuits, transmission_status, noise_model = apply_channel_noise(
-    alice_circuits,
-    p_error=p_error,
+# Run BB84 pipeline for active view
+sim_result = run_single_trial(
+    n_bits=n_bits,
     distance_km=distance_km,
-    attenuation_db_per_km=attenuation,
+    p_error=p_error,
+    attenuation=attenuation,
+    eve_enabled=eve_enabled,
+    eavesdrop_prob=eavesdrop_prob,
+    qber_threshold=qber_threshold,
 )
 
-if eve_enabled and eavesdrop_prob > 0:
-    channel_circuits, eve_bases, eve_bits = intercept_and_resend(
-        surviving_circuits,
-        transmission_status,
-        eavesdrop_prob=eavesdrop_prob,
-    )
-else:
-    channel_circuits = surviving_circuits
-    eve_bases = [None] * n_bits
-    eve_bits = [None] * n_bits
-
-bob_bases, bob_results = measure_message(
-    channel_circuits,
-    transmission_status,
-    noise_model=noise_model,
-)
-
-sifted_alice, sifted_bob, matched_indices = sift_keys(
-    alice_bits, alice_bases, bob_bases, bob_results
-)
-
-report = analyze_qber(sifted_alice, sifted_bob, qber_threshold=qber_threshold)
+alice_bits = sim_result["alice_bits"]
+alice_bases = sim_result["alice_bases"]
+transmission_status = sim_result["transmission_status"]
+eve_bases = sim_result["eve_bases"]
+eve_bits = sim_result["eve_bits"]
+bob_bases = sim_result["bob_bases"]
+bob_results = sim_result["bob_results"]
+matched_indices = sim_result["matched_indices"]
+report = sim_result["report"]
 
 # Security banner
 if report["eavesdropping_suspected"]:
@@ -276,6 +376,7 @@ else:
         st.code(recovered_msg if recovered_msg else "[Enter text above]", language="text")
 
 # Visual analytics: Survival curve & Pipeline funnel
+st.divider()
 left_chart, right_chart = st.columns(2)
 
 with left_chart:
@@ -303,7 +404,7 @@ with left_chart:
         yaxis_range=[0, 105],
         height=340,
     )
-    st.plotly_chart(fig_loss, width="stretch")
+    render_plotly_clean(fig_loss)
 
 with right_chart:
     stages = ["Sent", "Survived Fiber", "Matching Bases", "Safe Key Bits"]
@@ -328,7 +429,67 @@ with right_chart:
         yaxis_title="Number of Qubits / Bits",
         height=340,
     )
-    st.plotly_chart(fig_funnel, width="stretch")
+    render_plotly_clean(fig_funnel)
+
+# Step 3: QBER vs. Eve Interception Probability Sweep
+st.divider()
+st.subheader("QBER Sweep Across Eve Interception Probability")
+
+sweep_col1, sweep_col2 = st.columns([1, 3])
+with sweep_col1:
+    trials_per_point = st.select_slider(
+        "Trials per Interception Step",
+        options=[5, 10, 20, 30],
+        value=10,
+    )
+    st.caption(
+        "Intercept-resend eavesdropping in BB84 introduces roughly 0.25 × p_eve "
+        "additional bit errors on sifted bits (reaching ~25% at 100% interception), "
+        "plus baseline channel noise."
+    )
+
+probs_pct, avg_qber_pct, abort_rate_pct = compute_eve_qber_sweep(
+    n_bits=n_bits,
+    distance_km=distance_km,
+    p_error=p_error,
+    attenuation=attenuation,
+    qber_threshold=qber_threshold,
+    trials_per_point=trials_per_point,
+    base_seed=int(seed_input),
+)
+
+with sweep_col2:
+    fig_sweep = go.Figure()
+    fig_sweep.add_trace(
+        go.Scatter(
+            x=probs_pct,
+            y=avg_qber_pct,
+            mode="lines+markers",
+            name="Mean Measured QBER (%)",
+        )
+    )
+    fig_sweep.add_trace(
+        go.Scatter(
+            x=probs_pct,
+            y=abort_rate_pct,
+            mode="lines+markers",
+            line=dict(dash="dot"),
+            name="Key Abort Rate (%)",
+        )
+    )
+    fig_sweep.add_hline(
+        y=qber_threshold_pct,
+        line_dash="dash",
+        annotation_text=f"Abort Threshold ({qber_threshold_pct:.1f}%)",
+    )
+    fig_sweep.update_layout(
+        title="QBER & Abort Rate vs. Eve Interception Probability",
+        xaxis_title="Eve Interception Probability (%)",
+        yaxis_title="Percentage (%)",
+        xaxis_range=[0, 102],
+        height=360,
+    )
+    render_plotly_clean(fig_sweep)
 
 # Bit-by-bit inspection table + CSV export
 with st.expander("Inspect Bit-by-Bit Transmission Log", expanded=False):
