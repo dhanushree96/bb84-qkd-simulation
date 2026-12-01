@@ -59,7 +59,11 @@ def xor_encrypt_decrypt(text: str, key_bits: list[int]) -> tuple[list[int], str,
     recovered_bits = [c ^ k for c, k in zip(cipher_bits, key_stream)]
 
     cipher_bit_str = "".join(map(str, cipher_bits))
-    cipher_hex = f"{int(cipher_bit_str, 2):0{(len(cipher_bit_str) + 3) // 4}x}" if cipher_bit_str else ""
+    cipher_hex = (
+        f"{int(cipher_bit_str, 2):0{(len(cipher_bit_str) + 3) // 4}x}"
+        if cipher_bit_str
+        else ""
+    )
     recovered_text = bits_to_text(recovered_bits)
     return cipher_bits, cipher_hex, recovered_text
 
@@ -141,7 +145,6 @@ def compute_eve_qber_sweep(
         aborts = 0
 
         for _ in range(trials_per_point):
-            # Isolate trial randomness deterministically per sweep call
             trial_seed = rng.randint(1, 10**9)
             prev_state = random.getstate()
             random.seed(trial_seed)
@@ -324,210 +327,267 @@ bob_results = sim_result["bob_results"]
 matched_indices = sim_result["matched_indices"]
 report = sim_result["report"]
 
-# Security banner
-if report["eavesdropping_suspected"]:
-    st.error(
-        f"Security Alert: QBER is {report['qber'] * 100:.2f}% "
-        f"(above {qber_threshold * 100:.1f}% threshold). Key exchange aborted."
-    )
-else:
-    st.success(
-        f"Channel Within Threshold: QBER is {report['qber'] * 100:.2f}% "
-        f"(below {qber_threshold * 100:.1f}% threshold). Key established."
-    )
-
-# Top-level KPIs
-col1, col2, col3, col4, col5 = st.columns(5)
 survived_count = sum(transmission_status)
 survival_pct = (survived_count / n_bits) * 100 if n_bits else 0.0
-
-col1.metric("Survived Fiber", f"{survived_count}/{n_bits}", f"{survival_pct:.1f}%")
-col2.metric("Sifted Key Bits", f"{report['sifted_length']}")
-col3.metric("Bit Mismatches", f"{report['mismatches']}")
-col4.metric("Measured QBER", f"{report['qber'] * 100:.2f}%")
-col5.metric("Eve Suspected", "Yes" if report["eavesdropping_suspected"] else "No")
-
 final_key = report["final_key"]
 key_display = "".join(map(str, final_key)) if final_key else "[ABORTED]"
-st.code(f"Final Shared Key: {key_display}", language="text")
 
-# Step 2: Live Message Encryption & Decryption Demo
-st.divider()
-st.subheader("Live Message Encryption & Decryption Demo")
+matched_set = set(matched_indices)
+rows = []
+for i in range(n_bits):
+    survived = transmission_status[i]
+    basis_match = alice_bases[i] == bob_bases[i]
+    in_sifted = i in matched_set
+    bit_mismatch = in_sifted and (alice_bits[i] != bob_results[i])
 
-if report["eavesdropping_suspected"] or not final_key:
-    st.warning(
-        "Encryption is locked because the BB84 key was aborted or no safe key bits were produced. "
-        "Lower the noise/eavesdropping or click 'Ideal Fiber' to establish a valid key."
-    )
-else:
-    secret_msg = st.text_input(
-        "Enter a message to encrypt with the BB84 key",
-        value="Quantum safe communication from Chennai!",
-    )
-    cipher_bits, cipher_hex, recovered_msg = xor_encrypt_decrypt(secret_msg, final_key)
-
-    enc_col, dec_col = st.columns(2)
-    with enc_col:
-        st.caption(f"Encrypted Output ({len(cipher_bits)} bits, XORed with {len(final_key)}-bit key)")
-        st.code(f"Hex:  {cipher_hex}\nBits: {''.join(map(str, cipher_bits))}", language="text")
-    with dec_col:
-        st.caption("Bob's Decrypted Plaintext")
-        st.code(recovered_msg if recovered_msg else "[Enter text above]", language="text")
-
-# Visual analytics: Survival curve & Pipeline funnel
-st.divider()
-left_chart, right_chart = st.columns(2)
-
-with left_chart:
-    distances = list(range(0, 155, 5))
-    survival_curve = [10 ** (- (attenuation * d) / 10.0) * 100 for d in distances]
-
-    fig_loss = go.Figure()
-    fig_loss.add_trace(
-        go.Scatter(
-            x=distances,
-            y=survival_curve,
-            mode="lines",
-            name="Photon Survival (%)",
-        )
-    )
-    fig_loss.add_vline(
-        x=distance_km,
-        line_dash="dash",
-        annotation_text=f"Current: {distance_km:.0f} km",
-    )
-    fig_loss.update_layout(
-        title=f"Fiber Survival Curve ({attenuation:.2f} dB/km)",
-        xaxis_title="Distance (km)",
-        yaxis_title="Survival Probability (%)",
-        yaxis_range=[0, 105],
-        height=340,
-    )
-    render_plotly_clean(fig_loss)
-
-with right_chart:
-    stages = ["Sent", "Survived Fiber", "Matching Bases", "Safe Key Bits"]
-    counts = [
-        n_bits,
-        survived_count,
-        report["sifted_length"],
-        len(final_key),
-    ]
-
-    fig_funnel = go.Figure(
-        go.Bar(
-            x=stages,
-            y=counts,
-            text=counts,
-            textposition="auto",
-        )
-    )
-    fig_funnel.update_layout(
-        title="Key Bit Reduction Across Protocol Stages",
-        xaxis_title="Protocol Stage",
-        yaxis_title="Number of Qubits / Bits",
-        height=340,
-    )
-    render_plotly_clean(fig_funnel)
-
-# Step 3: QBER vs. Eve Interception Probability Sweep
-st.divider()
-st.subheader("QBER Sweep Across Eve Interception Probability")
-
-sweep_col1, sweep_col2 = st.columns([1, 3])
-with sweep_col1:
-    trials_per_point = st.select_slider(
-        "Trials per Interception Step",
-        options=[5, 10, 20, 30],
-        value=10,
-    )
-    st.caption(
-        "Intercept-resend eavesdropping in BB84 introduces roughly 0.25 × p_eve "
-        "additional bit errors on sifted bits (reaching ~25% at 100% interception), "
-        "plus baseline channel noise."
+    rows.append(
+        {
+            "Index": int(i),
+            "Alice Bit": str(alice_bits[i]),
+            "Alice Basis": str(alice_bases[i]),
+            "Survived": "Yes" if survived else "No",
+            "Eve Basis": str(eve_bases[i]) if eve_bases[i] is not None else "-",
+            "Eve Bit": str(eve_bits[i]) if eve_bits[i] is not None else "-",
+            "Bob Basis": str(bob_bases[i]),
+            "Bob Bit": str(bob_results[i]) if bob_results[i] is not None else "-",
+            "Basis Match": "Yes" if basis_match else "No",
+            "Sifted": "Yes" if in_sifted else "No",
+            "Mismatch": "Yes" if bit_mismatch else "No",
+        }
     )
 
-probs_pct, avg_qber_pct, abort_rate_pct = compute_eve_qber_sweep(
-    n_bits=n_bits,
-    distance_km=distance_km,
-    p_error=p_error,
-    attenuation=attenuation,
-    qber_threshold=qber_threshold,
-    trials_per_point=trials_per_point,
-    base_seed=int(seed_input),
+# Organize views into clean tabs
+tab_sim, tab_sweep, tab_walkthrough = st.tabs(
+    ["Simulation", "QBER Sweep", "Protocol Walkthrough"]
 )
 
-with sweep_col2:
-    fig_sweep = go.Figure()
-    fig_sweep.add_trace(
-        go.Scatter(
-            x=probs_pct,
-            y=avg_qber_pct,
-            mode="lines+markers",
-            name="Mean Measured QBER (%)",
+with tab_sim:
+    if report["eavesdropping_suspected"]:
+        st.error(
+            f"Security Alert: QBER is {report['qber'] * 100:.2f}% "
+            f"(above {qber_threshold * 100:.1f}% threshold). Key exchange aborted."
         )
-    )
-    fig_sweep.add_trace(
-        go.Scatter(
-            x=probs_pct,
-            y=abort_rate_pct,
-            mode="lines+markers",
-            line=dict(dash="dot"),
-            name="Key Abort Rate (%)",
-        )
-    )
-    fig_sweep.add_hline(
-        y=qber_threshold_pct,
-        line_dash="dash",
-        annotation_text=f"Abort Threshold ({qber_threshold_pct:.1f}%)",
-    )
-    fig_sweep.update_layout(
-        title="QBER & Abort Rate vs. Eve Interception Probability",
-        xaxis_title="Eve Interception Probability (%)",
-        yaxis_title="Percentage (%)",
-        xaxis_range=[0, 102],
-        height=360,
-    )
-    render_plotly_clean(fig_sweep)
-
-# Bit-by-bit inspection table + CSV export
-with st.expander("Inspect Bit-by-Bit Transmission Log", expanded=False):
-    matched_set = set(matched_indices)
-    rows = []
-    for i in range(n_bits):
-        survived = transmission_status[i]
-        basis_match = alice_bases[i] == bob_bases[i]
-        in_sifted = i in matched_set
-        bit_mismatch = in_sifted and (alice_bits[i] != bob_results[i])
-
-        rows.append(
-            {
-                "Index": int(i),
-                "Alice Bit": str(alice_bits[i]),
-                "Alice Basis": str(alice_bases[i]),
-                "Survived": "Yes" if survived else "No",
-                "Eve Basis": str(eve_bases[i]) if eve_bases[i] is not None else "-",
-                "Eve Bit": str(eve_bits[i]) if eve_bits[i] is not None else "-",
-                "Bob Basis": str(bob_bases[i]),
-                "Bob Bit": str(bob_results[i]) if bob_results[i] is not None else "-",
-                "Basis Match": "Yes" if basis_match else "No",
-                "Sifted": "Yes" if in_sifted else "No",
-                "Mismatch": "Yes" if bit_mismatch else "No",
-            }
+    else:
+        st.success(
+            f"Channel Within Threshold: QBER is {report['qber'] * 100:.2f}% "
+            f"(below {qber_threshold * 100:.1f}% threshold). Key established."
         )
 
-    st.dataframe(rows, width="stretch", hide_index=True)
+    col1, col2, col3, col4, col5 = st.columns(5)
+    col1.metric("Survived Fiber", f"{survived_count}/{n_bits}", f"{survival_pct:.1f}%")
+    col2.metric("Sifted Key Bits", f"{report['sifted_length']}")
+    col3.metric("Bit Mismatches", f"{report['mismatches']}")
+    col4.metric("Measured QBER", f"{report['qber'] * 100:.2f}%")
+    col5.metric("Eve Suspected", "Yes" if report["eavesdropping_suspected"] else "No")
 
-    csv_buffer = io.StringIO()
-    if rows:
-        writer = csv.DictWriter(csv_buffer, fieldnames=list(rows[0].keys()))
-        writer.writeheader()
-        writer.writerows(rows)
+    st.code(f"Final Shared Key: {key_display}", language="text")
 
-    st.download_button(
-        label="Download Bit-by-Bit Log (CSV)",
-        data=csv_buffer.getvalue(),
-        file_name=f"bb84_log_{int(distance_km)}km_eve_{int(eve_enabled)}.csv",
-        mime="text/csv",
+    st.divider()
+    st.subheader("Live Message Encryption & Decryption Demo")
+
+    if report["eavesdropping_suspected"] or not final_key:
+        st.warning(
+            "Encryption is locked because the BB84 key was aborted or no safe key bits were produced. "
+            "Lower the noise/eavesdropping or click 'Ideal Fiber' to establish a valid key."
+        )
+    else:
+        secret_msg = st.text_input(
+            "Enter a message to encrypt with the BB84 key",
+            value="",
+            placeholder="enter a message",
+        )
+        cipher_bits, cipher_hex, recovered_msg = xor_encrypt_decrypt(secret_msg, final_key)
+
+        enc_col, dec_col = st.columns(2)
+        with enc_col:
+            st.caption(
+                f"Encrypted Output ({len(cipher_bits)} bits, XORed with {len(final_key)}-bit key)"
+            )
+            st.code(
+                f"Hex:  {cipher_hex if cipher_hex else '-'}\nBits: {''.join(map(str, cipher_bits)) if cipher_bits else '-'}",
+                language="text",
+            )
+        with dec_col:
+            st.caption("decrypted message")
+            st.code(
+                recovered_msg if recovered_msg else "decrypted message",
+                language="text",
+            )
+
+    st.divider()
+    left_chart, right_chart = st.columns(2)
+
+    with left_chart:
+        distances = list(range(0, 155, 5))
+        survival_curve = [10 ** (- (attenuation * d) / 10.0) * 100 for d in distances]
+
+        fig_loss = go.Figure()
+        fig_loss.add_trace(
+            go.Scatter(
+                x=distances,
+                y=survival_curve,
+                mode="lines",
+                name="Photon Survival (%)",
+            )
+        )
+        fig_loss.add_vline(
+            x=distance_km,
+            line_dash="dash",
+            annotation_text=f"Current: {distance_km:.0f} km",
+        )
+        fig_loss.update_layout(
+            title=f"Fiber Survival Curve ({attenuation:.2f} dB/km)",
+            xaxis_title="Distance (km)",
+            yaxis_title="Survival Probability (%)",
+            yaxis_range=[0, 105],
+            height=340,
+        )
+        render_plotly_clean(fig_loss)
+
+    with right_chart:
+        stages = ["Sent", "Survived Fiber", "Matching Bases", "Safe Key Bits"]
+        counts = [
+            n_bits,
+            survived_count,
+            report["sifted_length"],
+            len(final_key),
+        ]
+
+        fig_funnel = go.Figure(
+            go.Bar(
+                x=stages,
+                y=counts,
+                text=counts,
+                textposition="auto",
+            )
+        )
+        fig_funnel.update_layout(
+            title="Key Bit Reduction Across Protocol Stages",
+            xaxis_title="Protocol Stage",
+            yaxis_title="Number of Qubits / Bits",
+            height=340,
+        )
+        render_plotly_clean(fig_funnel)
+
+    with st.expander("Inspect Bit-by-Bit Transmission Log", expanded=False):
+        st.dataframe(rows, width="stretch", hide_index=True)
+
+        csv_buffer = io.StringIO()
+        if rows:
+            writer = csv.DictWriter(csv_buffer, fieldnames=list(rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(rows)
+
+        st.download_button(
+            label="Download Bit-by-Bit Log (CSV)",
+            data=csv_buffer.getvalue(),
+            file_name=f"bb84_log_{int(distance_km)}km_eve_{int(eve_enabled)}.csv",
+            mime="text/csv",
+        )
+
+with tab_sweep:
+    st.subheader("QBER Sweep Across Eve Interception Probability")
+    sweep_col1, sweep_col2 = st.columns([1, 3])
+    with sweep_col1:
+        trials_per_point = st.select_slider(
+            "Trials per Interception Step",
+            options=[5, 10, 20, 30],
+            value=10,
+        )
+        st.caption(
+            "Intercept-resend eavesdropping in BB84 introduces roughly 0.25 × p_eve "
+            "additional bit errors on sifted bits (reaching ~25% at 100% interception), "
+            "plus baseline channel noise."
+        )
+
+    probs_pct, avg_qber_pct, abort_rate_pct = compute_eve_qber_sweep(
+        n_bits=n_bits,
+        distance_km=distance_km,
+        p_error=p_error,
+        attenuation=attenuation,
+        qber_threshold=qber_threshold,
+        trials_per_point=trials_per_point,
+        base_seed=int(seed_input),
     )
+
+    with sweep_col2:
+        fig_sweep = go.Figure()
+        fig_sweep.add_trace(
+            go.Scatter(
+                x=probs_pct,
+                y=avg_qber_pct,
+                mode="lines+markers",
+                name="Mean Measured QBER (%)",
+            )
+        )
+        fig_sweep.add_trace(
+            go.Scatter(
+                x=probs_pct,
+                y=abort_rate_pct,
+                mode="lines+markers",
+                line=dict(dash="dot"),
+                name="Key Abort Rate (%)",
+            )
+        )
+        fig_sweep.add_hline(
+            y=qber_threshold_pct,
+            line_dash="dash",
+            annotation_text=f"Abort Threshold ({qber_threshold_pct:.1f}%)",
+        )
+        fig_sweep.update_layout(
+            title="QBER & Abort Rate vs. Eve Interception Probability",
+            xaxis_title="Eve Interception Probability (%)",
+            yaxis_title="Percentage (%)",
+            xaxis_range=[0, 102],
+            height=380,
+        )
+        render_plotly_clean(fig_sweep)
+
+with tab_walkthrough:
+    st.subheader("BB84 Stage-by-Stage Walkthrough")
+    st.caption("Snapshot of the first 12 transmitted qubits from your current simulation run.")
+
+    sample_n = min(12, n_bits)
+    preview_rows = rows[:sample_n]
+
+    st.markdown("**1. Alice State Preparation (`alice.py`)**")
+    st.write(
+        "Alice generates random bits (`0` or `1`) and random bases (`Z` rectilinear or `X` diagonal), "
+        "encoding each qubit into its corresponding BB84 quantum state."
+    )
+    st.code(
+        f"Alice Bits  [:{sample_n}]: {' '.join(map(str, alice_bits[:sample_n]))}\n"
+        f"Alice Bases [:{sample_n}]: {' '.join(alice_bases[:sample_n])}",
+        language="text",
+    )
+
+    st.markdown("**2. Quantum Channel & Eve Interception (`channel.py`, `eve.py`)**")
+    st.write(
+        f"Photons travel over {distance_km:.1f} km of fiber at {attenuation:.2f} dB/km attenuation "
+        f"({survived_count}/{n_bits} survived) with {p_error_pct:.1f}% depolarizing error probability. "
+        + (
+            f"Eve intercepts with probability {eavesdrop_prob_pct}% using random bases and resends states."
+            if eve_enabled and eavesdrop_prob > 0
+            else "Eve is currently inactive."
+        )
+    )
+    st.code(
+        f"Survived    [:{sample_n}]: {' '.join('1' if s else '0' for s in transmission_status[:sample_n])}\n"
+        f"Eve Bases   [:{sample_n}]: {' '.join(str(b) if b is not None else '-' for b in eve_bases[:sample_n])}",
+        language="text",
+    )
+
+    st.markdown("**3. Bob Measurement, Sifting & QBER Check (`bob.py`, `sifting.py`, `analysis.py`)**")
+    st.write(
+        "Bob measures surviving qubits in randomly chosen `Z` or `X` bases. Over a public classical channel, "
+        "Alice and Bob keep only indices where their bases matched (sifting) and compare QBER against "
+        f"the {qber_threshold_pct:.1f}% abort threshold."
+    )
+    st.code(
+        f"Bob Bases   [:{sample_n}]: {' '.join(bob_bases[:sample_n])}\n"
+        f"Bob Results [:{sample_n}]: {' '.join(str(r) if r is not None else '-' for r in bob_results[:sample_n])}\n"
+        f"Sifted Bits / Mismatches / QBER: {report['sifted_length']} / {report['mismatches']} / {report['qber'] * 100:.2f}%",
+        language="text",
+    )
+
+    st.dataframe(preview_rows, width="stretch", hide_index=True)
