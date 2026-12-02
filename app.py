@@ -160,6 +160,34 @@ def estimate_post_processing(
     }
 
 
+def compute_skr_curve(
+    distances: list[float],
+    attenuation_db_per_km: float,
+    p_error: float,
+    eve_enabled: bool,
+    eavesdrop_prob: float,
+    qber_threshold: float,
+    ec_efficiency: float = 1.15,
+) -> tuple[list[float], float]:
+    """Compute asymptotic secret key fraction per pulse across distances (km)."""
+    effective_eve_qber = 0.25 * eavesdrop_prob if eve_enabled else 0.0
+    # Combined sifted bit error probability bounded at 0.5
+    qber_est = min(0.5, max(0.0, p_error * 0.5 + effective_eve_qber))
+    h2 = binary_entropy(qber_est)
+    secret_fraction = max(0.0, 1.0 - (1.0 + ec_efficiency) * h2)
+
+    skr_values: list[float] = []
+    for d in distances:
+        survival_prob = 10.0 ** (-(attenuation_db_per_km * d) / 10.0)
+        if qber_est >= qber_threshold or qber_est >= 0.11:
+            skr_values.append(0.0)
+        else:
+            skr = 0.5 * survival_prob * secret_fraction
+            skr_values.append(round(skr, 6))
+
+    return skr_values, qber_est
+
+
 def render_plotly_clean(fig: go.Figure) -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
@@ -669,7 +697,7 @@ with tab_sim:
     left_chart, right_chart = st.columns(2)
 
     with left_chart:
-        distances = list(range(0, 155, 5))
+        distances = [float(d) for d in range(0, 155, 5)]
         survival_curve = [10 ** (- (attenuation * d) / 10.0) * 100 for d in distances]
 
         fig_loss = go.Figure()
@@ -719,6 +747,43 @@ with tab_sim:
             height=340,
         )
         render_plotly_clean(fig_funnel)
+
+    st.divider()
+    skr_distances = [float(d) for d in range(0, 155, 5)]
+    skr_values, est_qber_for_skr = compute_skr_curve(
+        distances=skr_distances,
+        attenuation_db_per_km=attenuation,
+        p_error=p_error,
+        eve_enabled=eve_enabled,
+        eavesdrop_prob=eavesdrop_prob,
+        qber_threshold=qber_threshold,
+    )
+
+    fig_skr = go.Figure()
+    fig_skr.add_trace(
+        go.Scatter(
+            x=skr_distances,
+            y=skr_values,
+            mode="lines",
+            name="Secret Key Rate (bits / pulse)",
+        )
+    )
+    fig_skr.add_vline(
+        x=distance_km,
+        line_dash="dash",
+        annotation_text=f"Current: {distance_km:.0f} km",
+    )
+    fig_skr.update_layout(
+        title=(
+            f"Secret Key Rate vs. Fiber Distance "
+            f"(Est. QBER: {est_qber_for_skr * 100:.2f}%, {attenuation:.2f} dB/km)"
+        ),
+        xaxis_title="Fiber Distance (km)",
+        yaxis_title="Secret Key Bits per Transmitted Pulse",
+        yaxis_range=[0, max(0.05, max(skr_values) * 1.15 if skr_values else 0.05)],
+        height=350,
+    )
+    render_plotly_clean(fig_skr)
 
     with st.expander("Inspect Bit-by-Bit Transmission Log", expanded=False):
         st.dataframe(rows, width="stretch", hide_index=True)
