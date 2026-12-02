@@ -4,6 +4,7 @@ import io
 import math
 import random
 import warnings
+from typing import Optional
 import plotly.graph_objects as go
 import streamlit as st
 
@@ -14,8 +15,6 @@ from channel import apply_channel_noise
 from config_loader import load_config
 from eve import intercept_and_resend
 from sifting import sift_keys
-from typing import Optional
-
 
 st.set_page_config(
     page_title="BB84 QKD Simulation Dashboard",
@@ -28,7 +27,7 @@ sim_defaults = config.get("simulation", {})
 auth_defaults = config.get("auth", {})
 
 
-def get_valid_users() -> dict[str, str]:
+def get_valid_users() -> dict:
     users = {"alice": "bb84qkd", "admin": "quantum2026"}
     if isinstance(auth_defaults, dict):
         for u, p in auth_defaults.get("users", {}).items():
@@ -106,7 +105,7 @@ if not st.session_state.authenticated:
 st.title("BB84 Quantum Key Distribution Dashboard")
 st.caption(
     "Interactive simulation with fiber-optic attenuation, depolarizing noise, "
-    "intercept-resend eavesdropping, sifting, and QBER analysis."
+    "intercept-resend eavesdropping, PNS/decoy states, sifting, and QBER analysis."
 )
 
 
@@ -117,9 +116,9 @@ def binary_entropy(p: float) -> float:
 
 
 def reconcile_blocks_binary_search(
-    alice_block: list[int],
-    bob_block: list[int],
-) -> tuple[list[int], int, int]:
+    alice_block: list,
+    bob_block: list,
+) -> tuple:
     """Reconcile a single bit block using parity check + binary search on Bob's side."""
     corrected_bob = list(bob_block)
     if not alice_block:
@@ -127,7 +126,7 @@ def reconcile_blocks_binary_search(
 
     alice_parity = sum(alice_block) & 1
     bob_parity = sum(corrected_bob) & 1
-    leaked_bits = 1  # Initial block parity exchange
+    leaked_bits = 1
 
     if alice_parity == bob_parity:
         return corrected_bob, leaked_bits, 0
@@ -149,10 +148,10 @@ def reconcile_blocks_binary_search(
 
 
 def toeplitz_privacy_amplification(
-    key_bits: list[int],
+    key_bits: list,
     target_length: int,
     seed_value: int = 0,
-) -> list[int]:
+) -> list:
     """Compress key_bits to target_length using a binary Toeplitz hash matrix."""
     n = len(key_bits)
     m = max(0, min(target_length, n))
@@ -162,10 +161,9 @@ def toeplitz_privacy_amplification(
         return list(key_bits)
 
     rng = random.Random(seed_value if seed_value != 0 else None)
-    # A Toeplitz matrix of size m x n is defined by (m + n - 1) top/left edge bits
     toeplitz_seed = [rng.randint(0, 1) for _ in range(m + n - 1)]
 
-    amplified: list[int] = []
+    amplified = []
     for row in range(m):
         acc = 0
         for col in range(n):
@@ -176,9 +174,9 @@ def toeplitz_privacy_amplification(
 
 
 def run_error_correction_and_privacy_amplification(
-    matched_indices: list[int],
-    alice_bits: list[int],
-    bob_results: Optional[list],
+    matched_indices: list,
+    alice_bits: list,
+    bob_results: list,
     qber: float,
     aborted: bool,
     sample_fraction: float = 0.20,
@@ -229,7 +227,7 @@ def run_error_correction_and_privacy_amplification(
     else:
         block_size = min(raw_len, 16)
 
-    bob_reconciled: list[int] = []
+    bob_reconciled = []
     ec_leaked_bits = 0
     ec_fixed_errors = 0
 
@@ -243,7 +241,6 @@ def run_error_correction_and_privacy_amplification(
         ec_leaked_bits += leaked
         ec_fixed_errors += fixed
 
-    # Privacy amplification compression: account for EC leakage + Eve/noise uncertainty
     h2 = binary_entropy(min(max(qber, 0.0), 0.5))
     security_margin = min(1.0, 1.15 * h2 + 0.05)
     target_secret_len = max(
@@ -279,22 +276,111 @@ def run_error_correction_and_privacy_amplification(
     }
 
 
+def simulate_pns_and_decoy(
+    mu: float,
+    distance_km: float,
+    attenuation_db_per_km: float,
+    qber: float,
+    aborted: bool,
+    base_secret_bits: int,
+    pns_enabled: bool,
+    decoy_enabled: bool,
+) -> dict:
+    """Model Poisson photon-number statistics, PNS splitting risk, and decoy-state defense."""
+    p0 = math.exp(-mu)
+    p1 = mu * math.exp(-mu)
+    p_multi = max(0.0, 1.0 - p0 - p1)
+
+    transmittance = 10.0 ** (-(attenuation_db_per_km * distance_km) / 10.0)
+    # Multi-photon pulses are split when channel loss exceeds multi-photon fraction
+    pns_split_frac = min(1.0, p_multi / max(transmittance, 1e-6)) if pns_enabled else 0.0
+
+    h2 = binary_entropy(min(max(qber, 0.0), 0.5))
+    if aborted or base_secret_bits <= 0:
+        leaked_bits = 0
+        adjusted_bits = 0
+    elif not pns_enabled:
+        leaked_bits = 0
+        adjusted_bits = base_secret_bits
+    elif decoy_enabled:
+        # Decoy states isolate single-photon yield & bound multi-photon leakage
+        decoy_overhead_factor = 0.75
+        leaked_bits = int(math.ceil(base_secret_bits * pns_split_frac * 0.20))
+        adjusted_bits = max(
+            0,
+            int(math.floor(base_secret_bits * decoy_overhead_factor)) - leaked_bits,
+        )
+    else:
+        # Without decoys, multi-photon pulses can be tapped with low/zero QBER signature
+        leaked_bits = min(
+            base_secret_bits,
+            int(math.ceil(base_secret_bits * min(1.0, pns_split_frac * (1.0 - h2)))),
+        )
+        adjusted_bits = max(0, base_secret_bits - leaked_bits)
+
+    # Single-photon QBER estimate (decoy states tighten bound vs. raw QBER)
+    single_photon_qber_est = (
+        max(0.0, qber - 0.015) if decoy_enabled else min(0.5, qber + 0.02 * pns_split_frac)
+    )
+
+    return {
+        "p0_pct": p0 * 100.0,
+        "p1_pct": p1 * 100.0,
+        "p_multi_pct": p_multi * 100.0,
+        "transmittance_pct": transmittance * 100.0,
+        "pns_split_frac_pct": pns_split_frac * 100.0,
+        "leaked_bits": leaked_bits,
+        "adjusted_bits": adjusted_bits,
+        "single_photon_qber_pct": single_photon_qber_est * 100.0,
+    }
+
+
+def compute_pns_decoy_mu_sweep(
+    mu_values: list,
+    distance_km: float,
+    attenuation_db_per_km: float,
+    qber: float,
+    ec_efficiency: float = 1.15,
+) -> tuple:
+    """Compare secret key fraction per pulse vs mean photon number mu with/without decoys."""
+    no_decoy_skr = []
+    with_decoy_skr = []
+    transmittance = 10.0 ** (-(attenuation_db_per_km * distance_km) / 10.0)
+    h2 = binary_entropy(min(max(qber, 0.0), 0.5))
+    base_factor = max(0.0, 1.0 - (1.0 + ec_efficiency) * h2)
+
+    for m in mu_values:
+        p1 = m * math.exp(-m)
+        p_multi = max(0.0, 1.0 - math.exp(-m) - p1)
+        split_frac = min(1.0, p_multi / max(transmittance, 1e-6))
+
+        # Without decoy states: multi-photon fraction is vulnerable to PNS splitting
+        vulnerable_factor = max(0.0, base_factor * (1.0 - split_frac))
+        no_decoy_skr.append(round(0.5 * transmittance * p1 * vulnerable_factor, 6))
+
+        # With decoy states: single-photon pulses drive secure key generation
+        decoy_factor = max(0.0, base_factor * 0.80)
+        with_decoy_skr.append(round(0.5 * transmittance * p1 * decoy_factor, 6))
+
+    return no_decoy_skr, with_decoy_skr
+
+
 def compute_skr_curve(
-    distances: list[float],
+    distances: list,
     attenuation_db_per_km: float,
     p_error: float,
     eve_enabled: bool,
     eavesdrop_prob: float,
     qber_threshold: float,
     ec_efficiency: float = 1.15,
-) -> tuple[list[float], float]:
+) -> tuple:
     """Compute asymptotic secret key fraction per pulse across distances (km)."""
     effective_eve_qber = 0.25 * eavesdrop_prob if eve_enabled else 0.0
     qber_est = min(0.5, max(0.0, p_error * 0.5 + effective_eve_qber))
     h2 = binary_entropy(qber_est)
     secret_fraction = max(0.0, 1.0 - (1.0 + ec_efficiency) * h2)
 
-    skr_values: list[float] = []
+    skr_values = []
     for d in distances:
         survival_prob = 10.0 ** (-(attenuation_db_per_km * d) / 10.0)
         if qber_est >= qber_threshold or qber_est >= 0.11:
@@ -312,15 +398,15 @@ def render_plotly_clean(fig: go.Figure) -> None:
         st.plotly_chart(fig, use_container_width=True)
 
 
-def text_to_bits(text: str) -> list[int]:
-    bits: list[int] = []
+def text_to_bits(text: str) -> list:
+    bits = []
     for byte in text.encode("utf-8"):
         for shift in range(7, -1, -1):
             bits.append((byte >> shift) & 1)
     return bits
 
 
-def bits_to_text(bits: list[int]) -> str:
+def bits_to_text(bits: list) -> str:
     usable_len = (len(bits) // 8) * 8
     byte_values = bytearray()
     for i in range(0, usable_len, 8):
@@ -331,7 +417,7 @@ def bits_to_text(bits: list[int]) -> str:
     return byte_values.decode("utf-8", errors="replace")
 
 
-def xor_encrypt_decrypt(text: str, key_bits: list[int]) -> tuple[list[int], str, str]:
+def xor_encrypt_decrypt(text: str, key_bits: list) -> tuple:
     plain_bits = text_to_bits(text)
     if not plain_bits or not key_bits:
         return [], "", ""
@@ -349,7 +435,7 @@ def xor_encrypt_decrypt(text: str, key_bits: list[int]) -> tuple[list[int], str,
     return cipher_bits, cipher_hex, recovered_text
 
 
-def get_bloch_vector(bit: int, basis: str) -> tuple[float, float, float]:
+def get_bloch_vector(bit: int, basis: str) -> tuple:
     """Return (x, y, z) Bloch sphere coordinates for a BB84 prepared qubit."""
     if basis == "Z":
         return (0.0, 0.0, 1.0) if bit == 0 else (0.0, 0.0, -1.0)
@@ -502,15 +588,15 @@ def compute_eve_qber_sweep(
     qber_threshold: float,
     trials_per_point: int,
     base_seed: int,
-) -> tuple[list[int], list[float], list[float]]:
+) -> tuple:
     rng = random.Random(base_seed if base_seed != 0 else 42)
     probs_pct = list(range(0, 105, 10))
-    avg_qber_pct: list[float] = []
-    abort_rate_pct: list[float] = []
+    avg_qber_pct = []
+    abort_rate_pct = []
 
     for prob_pct in probs_pct:
         p_eve = prob_pct / 100.0
-        qber_samples: list[float] = []
+        qber_samples = []
         aborts = 0
 
         for _ in range(trials_per_point):
@@ -556,6 +642,9 @@ state_defaults = {
     "eve_enabled": False,
     "eavesdrop_prob_pct": 0,
     "qber_threshold_pct": 15.0,
+    "mean_photon_mu": 0.50,
+    "pns_enabled": False,
+    "decoy_enabled": True,
     "seed_input": 0,
 }
 for key, val in state_defaults.items():
@@ -571,6 +660,7 @@ def apply_preset(preset_name: str) -> None:
         st.session_state.attenuation = 0.20
         st.session_state.eve_enabled = False
         st.session_state.eavesdrop_prob_pct = 0
+        st.session_state.pns_enabled = False
     elif preset_name == "long_haul":
         st.session_state.n_bits = 200
         st.session_state.distance_km = 80.0
@@ -578,6 +668,8 @@ def apply_preset(preset_name: str) -> None:
         st.session_state.attenuation = 0.25
         st.session_state.eve_enabled = False
         st.session_state.eavesdrop_prob_pct = 0
+        st.session_state.pns_enabled = True
+        st.session_state.decoy_enabled = True
     elif preset_name == "noisy":
         st.session_state.n_bits = 150
         st.session_state.distance_km = 25.0
@@ -585,6 +677,7 @@ def apply_preset(preset_name: str) -> None:
         st.session_state.attenuation = 0.20
         st.session_state.eve_enabled = False
         st.session_state.eavesdrop_prob_pct = 0
+        st.session_state.pns_enabled = False
     elif preset_name == "eve_attack":
         st.session_state.n_bits = 120
         st.session_state.distance_km = 15.0
@@ -592,6 +685,8 @@ def apply_preset(preset_name: str) -> None:
         st.session_state.attenuation = 0.20
         st.session_state.eve_enabled = True
         st.session_state.eavesdrop_prob_pct = 100
+        st.session_state.pns_enabled = True
+        st.session_state.decoy_enabled = False
 
 
 # Sidebar controls
@@ -638,7 +733,7 @@ attenuation = st.sidebar.slider(
 )
 
 st.sidebar.divider()
-st.sidebar.subheader("Eavesdropper (Eve)")
+st.sidebar.subheader("Eavesdropper, PNS & Decoy States")
 eve_enabled = st.sidebar.toggle("Enable Eve (Intercept-Resend)", key="eve_enabled")
 eavesdrop_prob_pct = st.sidebar.slider(
     "Eve Interception Probability (%)",
@@ -649,6 +744,20 @@ eavesdrop_prob_pct = st.sidebar.slider(
     key="eavesdrop_prob_pct",
 )
 eavesdrop_prob = (eavesdrop_prob_pct / 100.0) if eve_enabled else 0.0
+
+mean_photon_mu = st.sidebar.slider(
+    "Mean Photon Number (μ)",
+    min_value=0.10,
+    max_value=0.80,
+    step=0.05,
+    key="mean_photon_mu",
+)
+pns_enabled = st.sidebar.toggle("Enable PNS Attack (Multi-Photon)", key="pns_enabled")
+decoy_enabled = st.sidebar.toggle(
+    "Enable Decoy-State Protection",
+    disabled=not pns_enabled,
+    key="decoy_enabled",
+)
 
 qber_threshold_pct = st.sidebar.slider(
     "Abort QBER Threshold (%)",
@@ -710,15 +819,29 @@ post_proc = run_error_correction_and_privacy_amplification(
     seed_value=int(seed_input),
 )
 
+pns_decoy = simulate_pns_and_decoy(
+    mu=mean_photon_mu,
+    distance_km=distance_km,
+    attenuation_db_per_km=attenuation,
+    qber=report["qber"],
+    aborted=report["eavesdropping_suspected"],
+    base_secret_bits=post_proc["final_secret_bits"],
+    pns_enabled=pns_enabled,
+    decoy_enabled=decoy_enabled,
+)
+
+active_secret_bits = (
+    pns_decoy["adjusted_bits"] if pns_enabled else post_proc["final_secret_bits"]
+)
 final_key = (
-    post_proc["final_secret_key"]
-    if (not report["eavesdropping_suspected"] and post_proc["final_secret_key"])
+    post_proc["final_secret_key"][:active_secret_bits]
+    if (not report["eavesdropping_suspected"] and active_secret_bits > 0)
     else []
 )
 key_display = (
     "".join(map(str, final_key))
     if final_key
-    else ("[ABORTED]" if report["eavesdropping_suspected"] else "[INSUFFICIENT BITS AFTER PA]")
+    else ("[ABORTED]" if report["eavesdropping_suspected"] else "[INSUFFICIENT BITS AFTER PA/PNS]")
 )
 
 matched_set = set(matched_indices)
@@ -790,7 +913,7 @@ with tab_sim:
         "Toeplitz hash",
     )
     pp_col4.metric(
-        "Final Secret Key Bits",
+        "Post-PA Secret Bits",
         f"{post_proc['final_secret_bits']}",
         f"{post_proc['yield_pct']:.1f}% of sifted",
     )
@@ -801,13 +924,79 @@ with tab_sim:
     )
 
     st.divider()
+    st.subheader("Photon-Number Splitting (PNS) Attack & Decoy-State Analysis")
+    pns_col1, pns_col2, pns_col3, pns_col4 = st.columns(4)
+    pns_col1.metric(
+        "Multi-Photon Pulses (n≥2)",
+        f"{pns_decoy['p_multi_pct']:.1f}%",
+        f"1-photon: {pns_decoy['p1_pct']:.1f}%",
+    )
+    pns_col2.metric(
+        "PNS Split Fraction",
+        f"{pns_decoy['pns_split_frac_pct']:.1f}%",
+        "Inactive" if not pns_enabled else ("Decoy guarded" if decoy_enabled else "Unprotected"),
+    )
+    pns_col3.metric(
+        "PNS Compromised Bits",
+        f"{pns_decoy['leaked_bits']} bits",
+        f"1-ph QBER est: {pns_decoy['single_photon_qber_pct']:.2f}%",
+    )
+    pns_col4.metric(
+        "PNS-Adjusted Secret Bits",
+        f"{active_secret_bits} bits",
+        "Decoy active" if (pns_enabled and decoy_enabled) else ("PNS off" if not pns_enabled else "No decoy"),
+    )
+    st.caption(
+        f"Poisson source at μ = {mean_photon_mu:.2f} (vacuum: {pns_decoy['p0_pct']:.1f}%, "
+        f"channel transmittance: {pns_decoy['transmittance_pct']:.1f}%). Decoy states separate "
+        "single-photon contributions from multi-photon pulses vulnerable to PNS splitting."
+    )
+
+    mu_grid = [round(0.10 + 0.05 * i, 2) for i in range(15)]
+    no_decoy_curve, with_decoy_curve = compute_pns_decoy_mu_sweep(
+        mu_values=mu_grid,
+        distance_km=distance_km,
+        attenuation_db_per_km=attenuation,
+        qber=report["qber"],
+    )
+    fig_pns = go.Figure()
+    fig_pns.add_trace(
+        go.Scatter(
+            x=mu_grid,
+            y=no_decoy_curve,
+            mode="lines+markers",
+            name="PNS Attack (No Decoy States)",
+        )
+    )
+    fig_pns.add_trace(
+        go.Scatter(
+            x=mu_grid,
+            y=with_decoy_curve,
+            mode="lines+markers",
+            name="Decoy-State Protected",
+        )
+    )
+    fig_pns.add_vline(
+        x=mean_photon_mu,
+        line_dash="dash",
+        annotation_text=f"μ = {mean_photon_mu:.2f}",
+    )
+    fig_pns.update_layout(
+        title="Secret Key Fraction vs. Mean Photon Number (μ) Under PNS Attack",
+        xaxis_title="Mean Photon Number (μ)",
+        yaxis_title="Secret Key Bits per Pulse",
+        height=340,
+    )
+    render_plotly_clean(fig_pns)
+
+    st.divider()
     st.subheader("Live Message Encryption & Decryption Demo")
 
     if report["eavesdropping_suspected"] or not final_key:
         st.warning(
-            "Encryption is locked because no final amplified key is available (aborted or too few "
-            "surviving bits after sifting, EC, and privacy amplification). Try 'Ideal Fiber' or "
-            "increase Transmitted Qubits (N)."
+            "Encryption is locked because no final key is available (aborted or too few "
+            "bits remaining after sifting, EC, privacy amplification, or PNS adjustment). "
+            "Try 'Ideal Fiber' or increase Transmitted Qubits (N)."
         )
     else:
         secret_msg = st.text_input(
@@ -820,7 +1009,7 @@ with tab_sim:
         enc_col, dec_col = st.columns(2)
         with enc_col:
             st.caption(
-                f"Encrypted Output ({len(cipher_bits)} bits, XORed with {len(final_key)}-bit amplified key)"
+                f"Encrypted Output ({len(cipher_bits)} bits, XORed with {len(final_key)}-bit key)"
             )
             st.code(
                 f"Hex:  {cipher_hex if cipher_hex else '-'}\nBits: {''.join(map(str, cipher_bits)) if cipher_bits else '-'}",
@@ -864,7 +1053,7 @@ with tab_sim:
         render_plotly_clean(fig_loss)
 
     with right_chart:
-        stages = ["Sent", "Survived Fiber", "Matching Bases", "Amplified Key"]
+        stages = ["Sent", "Survived Fiber", "Matching Bases", "Final Key"]
         counts = [
             n_bits,
             survived_count,
