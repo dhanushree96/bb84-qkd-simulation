@@ -1,6 +1,8 @@
 import csv
+import datetime
 import hmac
 import io
+import json
 import math
 import random
 import warnings
@@ -463,6 +465,129 @@ def compute_skr_curve(
             skr_values.append(round(skr, 6))
 
     return skr_values, qber_est
+
+
+def build_security_audit_report(
+    operator_name: str,
+    n_bits: int,
+    distance_km: float,
+    attenuation: float,
+    p_error_pct: float,
+    qber_threshold_pct: float,
+    seed_input: int,
+    survived_count: int,
+    survival_pct: float,
+    report: dict,
+    post_proc: dict,
+    mean_photon_mu: float,
+    pns_enabled: bool,
+    decoy_enabled: bool,
+    pns_decoy: dict,
+    final_key: list,
+    e91_compare_enabled: bool,
+    e91_result: dict,
+) -> tuple:
+    """Build Markdown and JSON representations of the current QKD session audit."""
+    timestamp_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    aborted = bool(report["eavesdropping_suspected"])
+    status_label = "ABORTED (SECURITY ALERT)" if aborted else "ESTABLISHED (WITHIN THRESHOLD)"
+    final_key_str = "".join(map(str, final_key)) if final_key else ""
+
+    payload = {
+        "generated_utc": timestamp_utc,
+        "operator": operator_name or "Operator",
+        "session_status": status_label,
+        "seed": int(seed_input),
+        "channel_parameters": {
+            "transmitted_qubits": int(n_bits),
+            "fiber_distance_km": float(distance_km),
+            "attenuation_db_per_km": float(attenuation),
+            "depolarizing_error_pct": float(p_error_pct),
+            "abort_qber_threshold_pct": float(qber_threshold_pct),
+            "mean_photon_mu": float(mean_photon_mu),
+        },
+        "bb84_results": {
+            "survived_qubits": int(survived_count),
+            "survival_pct": round(float(survival_pct), 2),
+            "sifted_bits": int(report["sifted_length"]),
+            "mismatches": int(report["mismatches"]),
+            "qber_pct": round(float(report["qber"]) * 100.0, 2),
+            "eavesdropping_suspected": aborted,
+            "final_secret_bits": int(len(final_key)),
+            "final_key_preview": final_key_str[:64],
+        },
+        "post_processing": {
+            "qber_sample_bits": int(post_proc["sample_bits"]),
+            "raw_key_bits": int(post_proc["raw_key_len"]),
+            "block_size": int(post_proc["block_size"]),
+            "ec_leaked_bits": int(post_proc["ec_leaked_bits"]),
+            "ec_fixed_errors": int(post_proc["ec_fixed_errors"]),
+            "reconciled_match_rate_pct": round(float(post_proc["reconciled_match_rate"]), 2),
+            "pa_compressed_bits": int(post_proc["pa_compressed_bits"]),
+        },
+        "pns_and_decoy": {
+            "pns_enabled": bool(pns_enabled),
+            "decoy_enabled": bool(decoy_enabled),
+            "multi_photon_share_pct": round(float(pns_decoy["p_multi_pct"]), 2),
+            "pns_split_frac_pct": round(float(pns_decoy["pns_split_frac_pct"]), 2),
+            "pns_compromised_bits": int(pns_decoy["leaked_bits"]),
+            "pns_adjusted_bits": int(pns_decoy["adjusted_bits"]),
+        },
+        "e91_comparison": (
+            {
+                "chsh_s": float(e91_result["chsh_s"]),
+                "qber_pct": round(float(e91_result["qber"]) * 100.0, 2),
+                "sifted_bits": int(e91_result["sifted_length"]),
+                "est_secret_bits": int(e91_result["est_secret_bits"]),
+                "aborted": bool(e91_result["aborted"]),
+            }
+            if e91_compare_enabled
+            else None
+        ),
+    }
+
+    lines = [
+        "# QKD Session Security Audit Report",
+        "",
+        f"- **Generated:** {timestamp_utc}",
+        f"- **Operator:** {operator_name or 'Operator'}",
+        f"- **Session Status:** {status_label}",
+        f"- **Random Seed:** {int(seed_input)}",
+        "",
+        "## 1. Channel & Source Configuration",
+        f"- Transmitted Qubits / Pairs (N): {n_bits}",
+        f"- Fiber Distance: {distance_km:.1f} km @ {attenuation:.2f} dB/km",
+        f"- Depolarizing Error Rate: {p_error_pct:.1f}%",
+        f"- Abort QBER Threshold: {qber_threshold_pct:.1f}%",
+        f"- Mean Photon Number (μ): {mean_photon_mu:.2f}",
+        "",
+        "## 2. BB84 Exchange & Key Metrics",
+        f"- Survived Fiber: {survived_count}/{n_bits} ({survival_pct:.1f}%)",
+        f"- Sifted Key Bits: {report['sifted_length']}",
+        f"- Bit Mismatches: {report['mismatches']}",
+        f"- Measured QBER: {report['qber'] * 100.0:.2f}%",
+        f"- Eve Suspected: {'Yes' if aborted else 'No'}",
+        f"- Final Secret Key Length: {len(final_key)} bits",
+        f"- Final Secret Key: {final_key_str if final_key_str else '[NONE]'}",
+        "",
+        "## 3. Error Correction, Privacy Amplification & PNS/Decoy",
+        f"- QBER Sample Bits: {post_proc['sample_bits']} (Raw Key Bits: {post_proc['raw_key_len']})",
+        f"- Block Parity + Binary Search: block size {post_proc['block_size']}, {post_proc['ec_leaked_bits']} parity bits leaked, {post_proc['ec_fixed_errors']} errors fixed ({post_proc['reconciled_match_rate']:.1f}% post-EC match)",
+        f"- Toeplitz Privacy Amplification: {post_proc['pa_compressed_bits']} bits compressed",
+        f"- PNS Attack / Decoy Protection: PNS={'Enabled' if pns_enabled else 'Disabled'}, Decoy={'Enabled' if decoy_enabled else 'Disabled'}, Multi-Photon (n≥2)={pns_decoy['p_multi_pct']:.1f}%, PNS Compromised={pns_decoy['leaked_bits']} bits",
+    ]
+
+    if e91_compare_enabled:
+        lines.extend([
+            "",
+            "## 4. E91 Entanglement Comparison",
+            f"- CHSH Parameter (|S|): {e91_result['chsh_s']:.3f}",
+            f"- E91 QBER: {e91_result['qber'] * 100.0:.2f}%",
+            f"- E91 Sifted / Est. Secret Bits: {e91_result['sifted_length']} / {e91_result['est_secret_bits']}",
+            f"- E91 Status: {'Aborted' if e91_result['aborted'] else 'Established'}",
+        ])
+
+    return "\n".join(lines), json.dumps(payload, indent=2)
 
 
 def render_plotly_clean(fig: go.Figure) -> None:
@@ -992,6 +1117,27 @@ e91_result = run_e91_trial(
     seed_value=(int(seed_input) + 7919) if int(seed_input) != 0 else 0,
 )
 
+audit_md, audit_json = build_security_audit_report(
+    operator_name=st.session_state.operator_name,
+    n_bits=n_bits,
+    distance_km=distance_km,
+    attenuation=attenuation,
+    p_error_pct=p_error_pct,
+    qber_threshold_pct=qber_threshold_pct,
+    seed_input=int(seed_input),
+    survived_count=survived_count,
+    survival_pct=survival_pct,
+    report=report,
+    post_proc=post_proc,
+    mean_photon_mu=mean_photon_mu,
+    pns_enabled=pns_enabled,
+    decoy_enabled=decoy_enabled,
+    pns_decoy=pns_decoy,
+    final_key=final_key,
+    e91_compare_enabled=e91_compare_enabled,
+    e91_result=e91_result,
+)
+
 matched_set = set(matched_indices)
 rows = []
 for i in range(n_bits):
@@ -1041,6 +1187,20 @@ with tab_sim:
     col5.metric("Eve Suspected", "Yes" if report["eavesdropping_suspected"] else "No")
 
     st.code(f"Amplified Shared Key: {key_display}", language="text")
+
+    rep_col1, rep_col2, _ = st.columns([1.3, 1.3, 2.4])
+    rep_col1.download_button(
+        label="Download Security Audit (Markdown)",
+        data=audit_md,
+        file_name=f"qkd_audit_{int(distance_km)}km_seed_{int(seed_input)}.md",
+        mime="text/markdown",
+    )
+    rep_col2.download_button(
+        label="Download Audit Snapshot (JSON)",
+        data=audit_json,
+        file_name=f"qkd_audit_{int(distance_km)}km_seed_{int(seed_input)}.json",
+        mime="application/json",
+    )
 
     if e91_compare_enabled:
         st.divider()
