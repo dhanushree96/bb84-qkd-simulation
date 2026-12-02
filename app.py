@@ -4,7 +4,6 @@ import io
 import math
 import random
 import warnings
-from typing import Optional
 import plotly.graph_objects as go
 import streamlit as st
 
@@ -105,7 +104,7 @@ if not st.session_state.authenticated:
 st.title("BB84 Quantum Key Distribution Dashboard")
 st.caption(
     "Interactive simulation with fiber-optic attenuation, depolarizing noise, "
-    "intercept-resend eavesdropping, PNS/decoy states, sifting, and QBER analysis."
+    "intercept-resend eavesdropping, PNS/decoy states, E91 comparison, and QBER analysis."
 )
 
 
@@ -292,7 +291,6 @@ def simulate_pns_and_decoy(
     p_multi = max(0.0, 1.0 - p0 - p1)
 
     transmittance = 10.0 ** (-(attenuation_db_per_km * distance_km) / 10.0)
-    # Multi-photon pulses are split when channel loss exceeds multi-photon fraction
     pns_split_frac = min(1.0, p_multi / max(transmittance, 1e-6)) if pns_enabled else 0.0
 
     h2 = binary_entropy(min(max(qber, 0.0), 0.5))
@@ -303,7 +301,6 @@ def simulate_pns_and_decoy(
         leaked_bits = 0
         adjusted_bits = base_secret_bits
     elif decoy_enabled:
-        # Decoy states isolate single-photon yield & bound multi-photon leakage
         decoy_overhead_factor = 0.75
         leaked_bits = int(math.ceil(base_secret_bits * pns_split_frac * 0.20))
         adjusted_bits = max(
@@ -311,14 +308,12 @@ def simulate_pns_and_decoy(
             int(math.floor(base_secret_bits * decoy_overhead_factor)) - leaked_bits,
         )
     else:
-        # Without decoys, multi-photon pulses can be tapped with low/zero QBER signature
         leaked_bits = min(
             base_secret_bits,
             int(math.ceil(base_secret_bits * min(1.0, pns_split_frac * (1.0 - h2)))),
         )
         adjusted_bits = max(0, base_secret_bits - leaked_bits)
 
-    # Single-photon QBER estimate (decoy states tighten bound vs. raw QBER)
     single_photon_qber_est = (
         max(0.0, qber - 0.015) if decoy_enabled else min(0.5, qber + 0.02 * pns_split_frac)
     )
@@ -354,15 +349,98 @@ def compute_pns_decoy_mu_sweep(
         p_multi = max(0.0, 1.0 - math.exp(-m) - p1)
         split_frac = min(1.0, p_multi / max(transmittance, 1e-6))
 
-        # Without decoy states: multi-photon fraction is vulnerable to PNS splitting
         vulnerable_factor = max(0.0, base_factor * (1.0 - split_frac))
         no_decoy_skr.append(round(0.5 * transmittance * p1 * vulnerable_factor, 6))
 
-        # With decoy states: single-photon pulses drive secure key generation
         decoy_factor = max(0.0, base_factor * 0.80)
         with_decoy_skr.append(round(0.5 * transmittance * p1 * decoy_factor, 6))
 
     return no_decoy_skr, with_decoy_skr
+
+
+def run_e91_trial(
+    n_pairs: int,
+    distance_km: float,
+    p_error: float,
+    attenuation: float,
+    eve_enabled: bool,
+    eavesdrop_prob: float,
+    qber_threshold: float,
+    seed_value: int = 0,
+) -> dict:
+    """Simulate entanglement-based E91 QKD using |Phi+> pairs and CHSH S witness."""
+    rng = random.Random(seed_value if seed_value != 0 else None)
+    survival_prob = 10.0 ** (-(attenuation * distance_km) / 10.0)
+
+    # E91 key bases: Z (0) and X (pi/2); CHSH test bases: pi/8 and 3*pi/8
+    alice_angles = [rng.choice([0.0, math.pi / 4.0, math.pi / 2.0]) for _ in range(n_pairs)]
+    bob_angles = [rng.choice([math.pi / 8.0, math.pi / 4.0, 3.0 * math.pi / 8.0]) for _ in range(n_pairs)]
+
+    survived_pairs = 0
+    sifted_alice = []
+    sifted_bob = []
+    chsh_terms = []
+
+    for a_ang, b_ang in zip(alice_angles, bob_angles):
+        if rng.random() > survival_prob:
+            continue
+        survived_pairs += 1
+
+        # Shared bit for |Phi+> state
+        shared_bit = rng.randint(0, 1)
+        a_bit = shared_bit
+        b_bit = shared_bit
+
+        # Depolarizing noise flips outcomes independently with probability p_error / 2
+        if rng.random() < (p_error * 0.5):
+            a_bit ^= 1
+        if rng.random() < (p_error * 0.5):
+            b_bit ^= 1
+
+        # Eve intercept-resend disturbs entanglement and introduces errors
+        if eve_enabled and eavesdrop_prob > 0 and rng.random() < eavesdrop_prob:
+            _ = rng.randint(0, 1)
+            if rng.random() < 0.25:
+                a_bit ^= 1
+            if rng.random() < 0.25:
+                b_bit ^= 1
+
+        # Key generation when both pick pi/4 (equivalent aligned basis in simulation)
+        if abs(a_ang - math.pi / 4.0) < 1e-6 and abs(b_ang - math.pi / 4.0) < 1e-6:
+            sifted_alice.append(a_bit)
+            sifted_bob.append(b_bit)
+        else:
+            # Map bit {0, 1} -> spin eigenvalue {+1, -1} for CHSH correlation
+            sa = 1.0 if a_bit == 0 else -1.0
+            sb = 1.0 if b_bit == 0 else -1.0
+            chsh_terms.append(sa * sb)
+
+    sifted_len = len(sifted_alice)
+    mismatches = sum(1 for a, b in zip(sifted_alice, sifted_bob) if a != b)
+    e91_qber = (mismatches / sifted_len) if sifted_len > 0 else 0.0
+
+    # Ideal CHSH |S| = 2*sqrt(2) ~ 2.828; degrades with noise & eavesdropping
+    mean_corr = (sum(chsh_terms) / len(chsh_terms)) if chsh_terms else 1.0
+    noise_factor = max(0.0, 1.0 - 2.0 * e91_qber)
+    chsh_s = round(2.0 * math.sqrt(2.0) * abs(mean_corr) * noise_factor, 3)
+
+    aborted = (e91_qber >= qber_threshold) or (chsh_s < 2.0 and len(chsh_terms) >= 5)
+    h2 = binary_entropy(min(max(e91_qber, 0.0), 0.5))
+    est_secret_bits = (
+        0
+        if aborted or sifted_len == 0
+        else max(0, int(math.floor(sifted_len * max(0.0, 1.0 - 2.15 * h2))))
+    )
+
+    return {
+        "survived_pairs": survived_pairs,
+        "sifted_length": sifted_len,
+        "mismatches": mismatches,
+        "qber": e91_qber,
+        "chsh_s": chsh_s,
+        "aborted": aborted,
+        "est_secret_bits": est_secret_bits,
+    }
 
 
 def compute_skr_curve(
@@ -645,6 +723,7 @@ state_defaults = {
     "mean_photon_mu": 0.50,
     "pns_enabled": False,
     "decoy_enabled": True,
+    "e91_compare_enabled": True,
     "seed_input": 0,
 }
 for key, val in state_defaults.items():
@@ -759,6 +838,13 @@ decoy_enabled = st.sidebar.toggle(
     key="decoy_enabled",
 )
 
+st.sidebar.divider()
+st.sidebar.subheader("Protocol Comparison")
+e91_compare_enabled = st.sidebar.toggle(
+    "Enable E91 Comparison Mode",
+    key="e91_compare_enabled",
+)
+
 qber_threshold_pct = st.sidebar.slider(
     "Abort QBER Threshold (%)",
     min_value=5.0,
@@ -844,6 +930,17 @@ key_display = (
     else ("[ABORTED]" if report["eavesdropping_suspected"] else "[INSUFFICIENT BITS AFTER PA/PNS]")
 )
 
+e91_result = run_e91_trial(
+    n_pairs=n_bits,
+    distance_km=distance_km,
+    p_error=p_error,
+    attenuation=attenuation,
+    eve_enabled=eve_enabled,
+    eavesdrop_prob=eavesdrop_prob,
+    qber_threshold=qber_threshold,
+    seed_value=(int(seed_input) + 7919) if int(seed_input) != 0 else 0,
+)
+
 matched_set = set(matched_indices)
 rows = []
 for i in range(n_bits):
@@ -893,6 +990,74 @@ with tab_sim:
     col5.metric("Eve Suspected", "Yes" if report["eavesdropping_suspected"] else "No")
 
     st.code(f"Amplified Shared Key: {key_display}", language="text")
+
+    if e91_compare_enabled:
+        st.divider()
+        st.subheader("E91 (Entanglement-Based QKD) Comparison Mode")
+        e91_c1, e91_c2, e91_c3, e91_c4 = st.columns(4)
+        e91_c1.metric(
+            "E91 CHSH Parameter (|S|)",
+            f"{e91_result['chsh_s']:.3f}",
+            "Bell violated (>2.0)" if e91_result["chsh_s"] >= 2.0 else "Classical / disturbed",
+        )
+        e91_c2.metric("E91 QBER", f"{e91_result['qber'] * 100:.2f}%")
+        e91_c3.metric(
+            "E91 Sifted Bits",
+            f"{e91_result['sifted_length']}",
+            f"{e91_result['survived_pairs']}/{n_bits} pairs survived",
+        )
+        e91_c4.metric(
+            "E91 Est. Secret Bits",
+            f"{e91_result['est_secret_bits']}",
+            "Aborted" if e91_result["aborted"] else "Active",
+        )
+
+        comp_table = [
+            {
+                "Metric": "Sifted Key Bits",
+                "BB84 (Prepare & Measure)": report["sifted_length"],
+                "E91 (Entangled |Φ+⟩)": e91_result["sifted_length"],
+            },
+            {
+                "Metric": "Measured QBER (%)",
+                "BB84 (Prepare & Measure)": round(report["qber"] * 100.0, 2),
+                "E91 (Entangled |Φ+⟩)": round(e91_result["qber"] * 100.0, 2),
+            },
+            {
+                "Metric": "Final / Est. Secret Bits",
+                "BB84 (Prepare & Measure)": len(final_key),
+                "E91 (Entangled |Φ+⟩)": e91_result["est_secret_bits"],
+            },
+            {
+                "Metric": "Eavesdropping / Abort Status",
+                "BB84 (Prepare & Measure)": "Aborted" if report["eavesdropping_suspected"] else "Established",
+                "E91 (Entangled |Φ+⟩)": "Aborted" if e91_result["aborted"] else "Established",
+            },
+        ]
+        st.dataframe(comp_table, width="stretch", hide_index=True)
+
+        fig_e91 = go.Figure()
+        fig_e91.add_trace(
+            go.Bar(
+                name="BB84",
+                x=["Sifted Bits", "Final / Est. Secret Bits"],
+                y=[report["sifted_length"], len(final_key)],
+            )
+        )
+        fig_e91.add_trace(
+            go.Bar(
+                name="E91",
+                x=["Sifted Bits", "Final / Est. Secret Bits"],
+                y=[e91_result["sifted_length"], e91_result["est_secret_bits"]],
+            )
+        )
+        fig_e91.update_layout(
+            barmode="group",
+            title="BB84 vs. E91 Bit Yield Comparison",
+            yaxis_title="Number of Bits",
+            height=300,
+        )
+        render_plotly_clean(fig_e91)
 
     st.divider()
     st.subheader("Error Correction & Privacy Amplification")
