@@ -14,6 +14,8 @@ from channel import apply_channel_noise
 from config_loader import load_config
 from eve import intercept_and_resend
 from sifting import sift_keys
+from typing import Optional
+
 
 st.set_page_config(
     page_title="BB84 QKD Simulation Dashboard",
@@ -114,48 +116,165 @@ def binary_entropy(p: float) -> float:
     return -(p * math.log2(p) + (1.0 - p) * math.log2(1.0 - p))
 
 
-def estimate_post_processing(
-    sifted_len: int,
+def reconcile_blocks_binary_search(
+    alice_block: list[int],
+    bob_block: list[int],
+) -> tuple[list[int], int, int]:
+    """Reconcile a single bit block using parity check + binary search on Bob's side."""
+    corrected_bob = list(bob_block)
+    if not alice_block:
+        return corrected_bob, 0, 0
+
+    alice_parity = sum(alice_block) & 1
+    bob_parity = sum(corrected_bob) & 1
+    leaked_bits = 1  # Initial block parity exchange
+
+    if alice_parity == bob_parity:
+        return corrected_bob, leaked_bits, 0
+
+    low = 0
+    high = len(corrected_bob) - 1
+    while low < high:
+        mid = (low + high) // 2
+        sub_alice_parity = sum(alice_block[low : mid + 1]) & 1
+        sub_bob_parity = sum(corrected_bob[low : mid + 1]) & 1
+        leaked_bits += 1
+        if sub_alice_parity != sub_bob_parity:
+            high = mid
+        else:
+            low = mid + 1
+
+    corrected_bob[low] ^= 1
+    return corrected_bob, leaked_bits, 1
+
+
+def toeplitz_privacy_amplification(
+    key_bits: list[int],
+    target_length: int,
+    seed_value: int = 0,
+) -> list[int]:
+    """Compress key_bits to target_length using a binary Toeplitz hash matrix."""
+    n = len(key_bits)
+    m = max(0, min(target_length, n))
+    if m == 0 or n == 0:
+        return []
+    if m == n:
+        return list(key_bits)
+
+    rng = random.Random(seed_value if seed_value != 0 else None)
+    # A Toeplitz matrix of size m x n is defined by (m + n - 1) top/left edge bits
+    toeplitz_seed = [rng.randint(0, 1) for _ in range(m + n - 1)]
+
+    amplified: list[int] = []
+    for row in range(m):
+        acc = 0
+        for col in range(n):
+            t_bit = toeplitz_seed[(m - 1 - row) + col]
+            acc ^= t_bit & key_bits[col]
+        amplified.append(acc)
+    return amplified
+
+
+def run_error_correction_and_privacy_amplification(
+    matched_indices: list[int],
+    alice_bits: list[int],
+    bob_results: Optional[list],
     qber: float,
     aborted: bool,
-    ec_efficiency: float = 1.15,
     sample_fraction: float = 0.20,
+    seed_value: int = 0,
 ) -> dict:
+    """Perform actual bit-level error reconciliation and Toeplitz privacy amplification."""
+    sifted_len = len(matched_indices)
     if sifted_len <= 0:
         return {
             "sample_bits": 0,
+            "raw_key_len": 0,
+            "block_size": 0,
             "ec_leaked_bits": 0,
+            "ec_fixed_errors": 0,
+            "reconciled_match_rate": 0.0,
             "pa_compressed_bits": 0,
-            "est_secret_bits": 0,
+            "final_secret_key": [],
+            "final_secret_bits": 0,
             "yield_pct": 0.0,
         }
 
     sample_bits = min(sifted_len, max(1, int(round(sifted_len * sample_fraction))))
-    remaining_after_sample = max(0, sifted_len - sample_bits)
+    key_indices = matched_indices[sample_bits:]
+    raw_len = len(key_indices)
 
-    h2 = binary_entropy(min(max(qber, 0.0), 0.5))
-    ec_leaked_bits = min(
-        remaining_after_sample,
-        int(math.ceil(remaining_after_sample * ec_efficiency * h2)),
-    )
-    pa_compressed_bits = min(
-        max(0, remaining_after_sample - ec_leaked_bits),
-        int(math.ceil(remaining_after_sample * h2)),
-    )
+    if aborted or raw_len == 0 or qber >= 0.25:
+        return {
+            "sample_bits": sample_bits,
+            "raw_key_len": raw_len,
+            "block_size": 0,
+            "ec_leaked_bits": 0,
+            "ec_fixed_errors": 0,
+            "reconciled_match_rate": 0.0,
+            "pa_compressed_bits": raw_len,
+            "final_secret_key": [],
+            "final_secret_bits": 0,
+            "yield_pct": 0.0,
+        }
 
-    if aborted or qber >= 0.25:
-        est_secret_bits = 0
+    alice_raw = [alice_bits[idx] for idx in key_indices]
+    bob_raw = [
+        int(bob_results[idx]) if bob_results[idx] is not None else 0
+        for idx in key_indices
+    ]
+
+    if qber > 0.0:
+        block_size = max(2, min(raw_len, int(round(0.73 / qber))))
     else:
-        est_secret_bits = max(
-            0, remaining_after_sample - ec_leaked_bits - pa_compressed_bits
-        )
+        block_size = min(raw_len, 16)
 
-    yield_pct = (est_secret_bits / sifted_len) * 100.0 if sifted_len else 0.0
+    bob_reconciled: list[int] = []
+    ec_leaked_bits = 0
+    ec_fixed_errors = 0
+
+    for start in range(0, raw_len, block_size):
+        end = min(raw_len, start + block_size)
+        rec_block, leaked, fixed = reconcile_blocks_binary_search(
+            alice_raw[start:end],
+            bob_raw[start:end],
+        )
+        bob_reconciled.extend(rec_block)
+        ec_leaked_bits += leaked
+        ec_fixed_errors += fixed
+
+    # Privacy amplification compression: account for EC leakage + Eve/noise uncertainty
+    h2 = binary_entropy(min(max(qber, 0.0), 0.5))
+    security_margin = min(1.0, 1.15 * h2 + 0.05)
+    target_secret_len = max(
+        0,
+        min(
+            raw_len,
+            int(math.floor(raw_len * (1.0 - security_margin))) - ec_leaked_bits,
+        ),
+    )
+    pa_compressed_bits = max(0, raw_len - target_secret_len)
+
+    final_secret_key = toeplitz_privacy_amplification(
+        alice_raw,
+        target_length=target_secret_len,
+        seed_value=seed_value,
+    )
+
+    matches_after_ec = sum(1 for a, b in zip(alice_raw, bob_reconciled) if a == b)
+    reconciled_match_rate = (matches_after_ec / raw_len) * 100.0 if raw_len else 0.0
+    yield_pct = (len(final_secret_key) / sifted_len) * 100.0 if sifted_len else 0.0
+
     return {
         "sample_bits": sample_bits,
+        "raw_key_len": raw_len,
+        "block_size": block_size,
         "ec_leaked_bits": ec_leaked_bits,
+        "ec_fixed_errors": ec_fixed_errors,
+        "reconciled_match_rate": reconciled_match_rate,
         "pa_compressed_bits": pa_compressed_bits,
-        "est_secret_bits": est_secret_bits,
+        "final_secret_key": final_secret_key,
+        "final_secret_bits": len(final_secret_key),
         "yield_pct": yield_pct,
     }
 
@@ -171,7 +290,6 @@ def compute_skr_curve(
 ) -> tuple[list[float], float]:
     """Compute asymptotic secret key fraction per pulse across distances (km)."""
     effective_eve_qber = 0.25 * eavesdrop_prob if eve_enabled else 0.0
-    # Combined sifted bit error probability bounded at 0.5
     qber_est = min(0.5, max(0.0, p_error * 0.5 + effective_eve_qber))
     h2 = binary_entropy(qber_est)
     secret_fraction = max(0.0, 1.0 - (1.0 + ec_efficiency) * h2)
@@ -235,7 +353,6 @@ def get_bloch_vector(bit: int, basis: str) -> tuple[float, float, float]:
     """Return (x, y, z) Bloch sphere coordinates for a BB84 prepared qubit."""
     if basis == "Z":
         return (0.0, 0.0, 1.0) if bit == 0 else (0.0, 0.0, -1.0)
-    # X basis: |+> -> +X (1, 0, 0), |-> -> -X (-1, 0, 0)
     return (1.0, 0.0, 0.0) if bit == 0 else (-1.0, 0.0, 0.0)
 
 
@@ -243,7 +360,6 @@ def build_bloch_figure(bit: int, basis: str) -> go.Figure:
     """Create a 3D Bloch sphere Plotly figure for a single BB84 state."""
     bx, by, bz = get_bloch_vector(bit, basis)
 
-    # Wireframe sphere circles (XY equator, XZ meridian, YZ meridian)
     theta = [i * 2 * math.pi / 60 for i in range(61)]
     cos_t = [math.cos(t) for t in theta]
     sin_t = [math.sin(t) for t in theta]
@@ -284,7 +400,6 @@ def build_bloch_figure(bit: int, basis: str) -> go.Figure:
         )
     )
 
-    # State vector from origin to (bx, by, bz)
     fig.add_trace(
         go.Scatter3d(
             x=[0.0, bx],
@@ -297,7 +412,6 @@ def build_bloch_figure(bit: int, basis: str) -> go.Figure:
         )
     )
 
-    # Axis labels
     fig.add_trace(
         go.Scatter3d(
             x=[0.0, 0.0, 1.15, -1.15],
@@ -586,13 +700,25 @@ report = sim_result["report"]
 
 survived_count = sum(transmission_status)
 survival_pct = (survived_count / n_bits) * 100 if n_bits else 0.0
-final_key = report["final_key"]
-key_display = "".join(map(str, final_key)) if final_key else "[ABORTED]"
 
-post_proc = estimate_post_processing(
-    sifted_len=report["sifted_length"],
+post_proc = run_error_correction_and_privacy_amplification(
+    matched_indices=matched_indices,
+    alice_bits=alice_bits,
+    bob_results=bob_results,
     qber=report["qber"],
     aborted=report["eavesdropping_suspected"],
+    seed_value=int(seed_input),
+)
+
+final_key = (
+    post_proc["final_secret_key"]
+    if (not report["eavesdropping_suspected"] and post_proc["final_secret_key"])
+    else []
+)
+key_display = (
+    "".join(map(str, final_key))
+    if final_key
+    else ("[ABORTED]" if report["eavesdropping_suspected"] else "[INSUFFICIENT BITS AFTER PA]")
 )
 
 matched_set = set(matched_indices)
@@ -643,22 +769,35 @@ with tab_sim:
     col4.metric("Measured QBER", f"{report['qber'] * 100:.2f}%")
     col5.metric("Eve Suspected", "Yes" if report["eavesdropping_suspected"] else "No")
 
-    st.code(f"Final Shared Key: {key_display}", language="text")
+    st.code(f"Amplified Shared Key: {key_display}", language="text")
 
     st.divider()
-    st.subheader("Error Correction & Privacy Amplification Yield Estimate")
+    st.subheader("Error Correction & Privacy Amplification")
     pp_col1, pp_col2, pp_col3, pp_col4 = st.columns(4)
-    pp_col1.metric("QBER Sample Bits (~20%)", f"{post_proc['sample_bits']}")
-    pp_col2.metric("Error Correction Overhead", f"{post_proc['ec_leaked_bits']} bits")
-    pp_col3.metric("Privacy Amplification", f"{post_proc['pa_compressed_bits']} bits")
+    pp_col1.metric(
+        "QBER Sample Bits (~20%)",
+        f"{post_proc['sample_bits']}",
+        f"{post_proc['raw_key_len']} raw key bits",
+    )
+    pp_col2.metric(
+        "EC Parity Leaked",
+        f"{post_proc['ec_leaked_bits']} bits",
+        f"{post_proc['ec_fixed_errors']} errors fixed",
+    )
+    pp_col3.metric(
+        "PA Compressed",
+        f"{post_proc['pa_compressed_bits']} bits",
+        "Toeplitz hash",
+    )
     pp_col4.metric(
-        "Est. Secret Key Bits",
-        f"{post_proc['est_secret_bits']}",
+        "Final Secret Key Bits",
+        f"{post_proc['final_secret_bits']}",
         f"{post_proc['yield_pct']:.1f}% of sifted",
     )
     st.caption(
-        "Estimated using binary entropy h₂(Q) with 1.15× error-correction reconciliation overhead "
-        "and privacy amplification compression across the remaining sifted bits."
+        f"Block parity + binary search reconciliation (block size: {post_proc['block_size']}, "
+        f"post-EC match rate: {post_proc['reconciled_match_rate']:.1f}%) followed by binary "
+        "Toeplitz matrix privacy amplification."
     )
 
     st.divider()
@@ -666,8 +805,9 @@ with tab_sim:
 
     if report["eavesdropping_suspected"] or not final_key:
         st.warning(
-            "Encryption is locked because the BB84 key was aborted or no safe key bits were produced. "
-            "Lower the noise/eavesdropping or click 'Ideal Fiber' to establish a valid key."
+            "Encryption is locked because no final amplified key is available (aborted or too few "
+            "surviving bits after sifting, EC, and privacy amplification). Try 'Ideal Fiber' or "
+            "increase Transmitted Qubits (N)."
         )
     else:
         secret_msg = st.text_input(
@@ -680,7 +820,7 @@ with tab_sim:
         enc_col, dec_col = st.columns(2)
         with enc_col:
             st.caption(
-                f"Encrypted Output ({len(cipher_bits)} bits, XORed with {len(final_key)}-bit key)"
+                f"Encrypted Output ({len(cipher_bits)} bits, XORed with {len(final_key)}-bit amplified key)"
             )
             st.code(
                 f"Hex:  {cipher_hex if cipher_hex else '-'}\nBits: {''.join(map(str, cipher_bits)) if cipher_bits else '-'}",
@@ -724,7 +864,7 @@ with tab_sim:
         render_plotly_clean(fig_loss)
 
     with right_chart:
-        stages = ["Sent", "Survived Fiber", "Matching Bases", "Safe Key Bits"]
+        stages = ["Sent", "Survived Fiber", "Matching Bases", "Amplified Key"]
         counts = [
             n_bits,
             survived_count,
