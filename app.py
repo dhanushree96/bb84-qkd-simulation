@@ -163,7 +163,7 @@ def estimate_post_processing(
 def render_plotly_clean(fig: go.Figure) -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
-        st.plotly_chart(fig, width="stretch")
+        st.plotly_chart(fig, use_container_width=True)
 
 
 def text_to_bits(text: str) -> list[int]:
@@ -201,6 +201,98 @@ def xor_encrypt_decrypt(text: str, key_bits: list[int]) -> tuple[list[int], str,
     )
     recovered_text = bits_to_text(recovered_bits)
     return cipher_bits, cipher_hex, recovered_text
+
+
+def get_bloch_vector(bit: int, basis: str) -> tuple[float, float, float]:
+    """Return (x, y, z) Bloch sphere coordinates for a BB84 prepared qubit."""
+    if basis == "Z":
+        return (0.0, 0.0, 1.0) if bit == 0 else (0.0, 0.0, -1.0)
+    # X basis: |+> -> +X (1, 0, 0), |-> -> -X (-1, 0, 0)
+    return (1.0, 0.0, 0.0) if bit == 0 else (-1.0, 0.0, 0.0)
+
+
+def build_bloch_figure(bit: int, basis: str) -> go.Figure:
+    """Create a 3D Bloch sphere Plotly figure for a single BB84 state."""
+    bx, by, bz = get_bloch_vector(bit, basis)
+
+    # Wireframe sphere circles (XY equator, XZ meridian, YZ meridian)
+    theta = [i * 2 * math.pi / 60 for i in range(61)]
+    cos_t = [math.cos(t) for t in theta]
+    sin_t = [math.sin(t) for t in theta]
+    zeros = [0.0] * 61
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter3d(
+            x=cos_t,
+            y=sin_t,
+            z=zeros,
+            mode="lines",
+            line=dict(color="gray", width=2),
+            name="XY Plane",
+            showlegend=False,
+        )
+    )
+    fig.add_trace(
+        go.Scatter3d(
+            x=cos_t,
+            y=zeros,
+            z=sin_t,
+            mode="lines",
+            line=dict(color="gray", width=2),
+            name="XZ Plane",
+            showlegend=False,
+        )
+    )
+    fig.add_trace(
+        go.Scatter3d(
+            x=zeros,
+            y=cos_t,
+            z=sin_t,
+            mode="lines",
+            line=dict(color="gray", width=2),
+            name="YZ Plane",
+            showlegend=False,
+        )
+    )
+
+    # State vector from origin to (bx, by, bz)
+    fig.add_trace(
+        go.Scatter3d(
+            x=[0.0, bx],
+            y=[0.0, by],
+            z=[0.0, bz],
+            mode="lines+markers",
+            line=dict(color="#ef4444", width=6),
+            marker=dict(size=[3, 7], color="#ef4444"),
+            name=f"State ({bit}, {basis})",
+        )
+    )
+
+    # Axis labels
+    fig.add_trace(
+        go.Scatter3d(
+            x=[0.0, 0.0, 1.15, -1.15],
+            y=[0.0, 0.0, 0.0, 0.0],
+            z=[1.15, -1.15, 0.0, 0.0],
+            mode="text",
+            text=["|0⟩ (+Z)", "|1⟩ (-Z)", "|+⟩ (+X)", "|−⟩ (-X)"],
+            showlegend=False,
+        )
+    )
+
+    fig.update_layout(
+        title=f"Bloch Sphere — Bit {bit}, Basis {basis}",
+        scene=dict(
+            xaxis=dict(range=[-1.2, 1.2], title="X"),
+            yaxis=dict(range=[-1.2, 1.2], title="Y"),
+            zaxis=dict(range=[-1.2, 1.2], title="Z"),
+            aspectmode="cube",
+        ),
+        height=340,
+        margin=dict(l=0, r=0, t=35, b=0),
+    )
+    return fig
 
 
 def run_single_trial(
@@ -750,3 +842,52 @@ with tab_walkthrough:
     )
 
     st.dataframe(preview_rows, width="stretch", hide_index=True)
+
+    st.divider()
+    st.subheader("Interactive Qubit Circuit & Bloch Sphere Inspector")
+    insp_idx = st.slider(
+        "Select Qubit Index to Inspect",
+        min_value=0,
+        max_value=max(0, n_bits - 1),
+        value=0,
+        key="inspect_qubit_idx",
+    )
+
+    insp_bit = alice_bits[insp_idx]
+    insp_basis = alice_bases[insp_idx]
+    insp_bob_basis = bob_bases[insp_idx]
+    insp_survived = transmission_status[insp_idx]
+    insp_eve_basis = eve_bases[insp_idx]
+    insp_eve_bit = eve_bits[insp_idx]
+    insp_bob_bit = bob_results[insp_idx]
+
+    alice_insp_qc = encode_message([insp_bit], [insp_basis])[0]
+    bob_insp_qc = alice_insp_qc.copy()
+    if insp_bob_basis == "X":
+        bob_insp_qc.h(0)
+    bob_insp_qc.measure_all()
+
+    vis_left, vis_right = st.columns([1.2, 1])
+    with vis_left:
+        st.markdown("**Alice Preparation Circuit (`alice.py`)**")
+        st.code(alice_insp_qc.draw(output="text"), language="text")
+
+        st.markdown(f"**Bob Measurement Circuit (Basis `{insp_bob_basis}`)**")
+        st.code(bob_insp_qc.draw(output="text"), language="text")
+
+        eve_summary = (
+            f"{insp_eve_basis} / {insp_eve_bit}"
+            if insp_eve_basis is not None and insp_eve_bit is not None
+            else "-"
+        )
+        bob_summary = str(insp_bob_bit) if insp_bob_bit is not None else "-"
+        st.text(
+            f"Qubit #{insp_idx}: Alice sent bit {insp_bit} in {insp_basis} basis | "
+            f"Survived: {'Yes' if insp_survived else 'No'} | "
+            f"Eve: {eve_summary} | "
+            f"Bob measured {bob_summary} in {insp_bob_basis} basis"
+        )
+
+    with vis_right:
+        bloch_fig = build_bloch_figure(insp_bit, insp_basis)
+        render_plotly_clean(bloch_fig)
