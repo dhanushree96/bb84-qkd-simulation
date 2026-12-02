@@ -53,6 +53,8 @@ if "authenticated" not in st.session_state:
     st.session_state.authenticated = False
 if "operator_name" not in st.session_state:
     st.session_state.operator_name = ""
+if "sim_nonce" not in st.session_state:
+    st.session_state.sim_nonce = 0
 
 
 def render_login_screen() -> None:
@@ -372,7 +374,6 @@ def run_e91_trial(
     rng = random.Random(seed_value if seed_value != 0 else None)
     survival_prob = 10.0 ** (-(attenuation * distance_km) / 10.0)
 
-    # E91 key bases: Z (0) and X (pi/2); CHSH test bases: pi/8 and 3*pi/8
     alice_angles = [rng.choice([0.0, math.pi / 4.0, math.pi / 2.0]) for _ in range(n_pairs)]
     bob_angles = [rng.choice([math.pi / 8.0, math.pi / 4.0, 3.0 * math.pi / 8.0]) for _ in range(n_pairs)]
 
@@ -386,18 +387,15 @@ def run_e91_trial(
             continue
         survived_pairs += 1
 
-        # Shared bit for |Phi+> state
         shared_bit = rng.randint(0, 1)
         a_bit = shared_bit
         b_bit = shared_bit
 
-        # Depolarizing noise flips outcomes independently with probability p_error / 2
         if rng.random() < (p_error * 0.5):
             a_bit ^= 1
         if rng.random() < (p_error * 0.5):
             b_bit ^= 1
 
-        # Eve intercept-resend disturbs entanglement and introduces errors
         if eve_enabled and eavesdrop_prob > 0 and rng.random() < eavesdrop_prob:
             _ = rng.randint(0, 1)
             if rng.random() < 0.25:
@@ -405,12 +403,10 @@ def run_e91_trial(
             if rng.random() < 0.25:
                 b_bit ^= 1
 
-        # Key generation when both pick pi/4 (equivalent aligned basis in simulation)
         if abs(a_ang - math.pi / 4.0) < 1e-6 and abs(b_ang - math.pi / 4.0) < 1e-6:
             sifted_alice.append(a_bit)
             sifted_bob.append(b_bit)
         else:
-            # Map bit {0, 1} -> spin eigenvalue {+1, -1} for CHSH correlation
             sa = 1.0 if a_bit == 0 else -1.0
             sb = 1.0 if b_bit == 0 else -1.0
             chsh_terms.append(sa * sb)
@@ -419,7 +415,6 @@ def run_e91_trial(
     mismatches = sum(1 for a, b in zip(sifted_alice, sifted_bob) if a != b)
     e91_qber = (mismatches / sifted_len) if sifted_len > 0 else 0.0
 
-    # Ideal CHSH |S| = 2*sqrt(2) ~ 2.828; degrades with noise & eavesdropping
     mean_corr = (sum(chsh_terms) / len(chsh_terms)) if chsh_terms else 1.0
     noise_factor = max(0.0, 1.0 - 2.0 * e91_qber)
     chsh_s = round(2.0 * math.sqrt(2.0) * abs(mean_corr) * noise_factor, 3)
@@ -601,6 +596,24 @@ def build_bloch_figure(bit: int, basis: str) -> go.Figure:
     return fig
 
 
+@st.cache_resource(show_spinner=False)
+def get_prepared_circuit(bit: int, basis: str):
+    """Cache reusable single-qubit BB84 preparation circuits for fast inspection."""
+    return encode_message([int(bit)], [str(basis)])[0]
+
+
+def format_circuit_diagram(bit: int, basis: str, bob_basis: str) -> tuple:
+    """Build clean text diagrams for Alice preparation and Bob measurement circuits."""
+    alice_qc = get_prepared_circuit(bit, basis)
+    bob_qc = alice_qc.copy()
+    if bob_basis == "X":
+        bob_qc.h(0)
+    bob_qc.measure_all()
+    alice_text = str(alice_qc.draw(output="text")).rstrip()
+    bob_text = str(bob_qc.draw(output="text")).rstrip()
+    return alice_text, bob_text
+
+
 def run_single_trial(
     n_bits: int,
     distance_km: float,
@@ -655,6 +668,36 @@ def run_single_trial(
         "matched_indices": matched_indices,
         "report": report,
     }
+
+
+@st.cache_data(show_spinner=False)
+def run_single_trial_cached(
+    n_bits: int,
+    distance_km: float,
+    p_error: float,
+    attenuation: float,
+    eve_enabled: bool,
+    eavesdrop_prob: float,
+    qber_threshold: float,
+    seed_input: int,
+    sim_nonce: int,
+) -> dict:
+    """Cache trial execution across UI re-renders while respecting seed and re-run clicks."""
+    rng = random.Random(seed_input if seed_input != 0 else (sim_nonce + 101))
+    prev_state = random.getstate()
+    random.seed(rng.randint(1, 10**9))
+    try:
+        return run_single_trial(
+            n_bits=n_bits,
+            distance_km=distance_km,
+            p_error=p_error,
+            attenuation=attenuation,
+            eve_enabled=eve_enabled,
+            eavesdrop_prob=eavesdrop_prob,
+            qber_threshold=qber_threshold,
+        )
+    finally:
+        random.setstate(prev_state)
 
 
 @st.cache_data(show_spinner=False)
@@ -768,6 +811,10 @@ def apply_preset(preset_name: str) -> None:
         st.session_state.decoy_enabled = False
 
 
+def bump_sim_nonce() -> None:
+    st.session_state.sim_nonce = int(st.session_state.sim_nonce) + 1
+
+
 # Sidebar controls
 st.sidebar.caption(f"Signed in as: **{st.session_state.operator_name}**")
 st.sidebar.header("Scenario Presets")
@@ -861,7 +908,12 @@ seed_input = st.sidebar.number_input(
     step=1,
     key="seed_input",
 )
-st.sidebar.button("Re-run Simulation", type="primary", width="stretch")
+st.sidebar.button(
+    "Re-run Simulation",
+    type="primary",
+    width="stretch",
+    on_click=bump_sim_nonce,
+)
 
 st.sidebar.divider()
 if st.sidebar.button("Logout", width="stretch"):
@@ -869,11 +921,8 @@ if st.sidebar.button("Logout", width="stretch"):
     st.session_state.operator_name = ""
     st.rerun()
 
-if seed_input != 0:
-    random.seed(int(seed_input))
-
-# Run BB84 pipeline for active view
-sim_result = run_single_trial(
+# Run cached BB84 pipeline for active view
+sim_result = run_single_trial_cached(
     n_bits=n_bits,
     distance_km=distance_km,
     p_error=p_error,
@@ -881,6 +930,8 @@ sim_result = run_single_trial(
     eve_enabled=eve_enabled,
     eavesdrop_prob=eavesdrop_prob,
     qber_threshold=qber_threshold,
+    seed_input=int(seed_input),
+    sim_nonce=int(st.session_state.sim_nonce),
 )
 
 alice_bits = sim_result["alice_bits"]
@@ -1015,18 +1066,18 @@ with tab_sim:
         comp_table = [
             {
                 "Metric": "Sifted Key Bits",
-                "BB84 (Prepare & Measure)": report["sifted_length"],
-                "E91 (Entangled |Φ+⟩)": e91_result["sifted_length"],
+                "BB84 (Prepare & Measure)": str(report["sifted_length"]),
+                "E91 (Entangled |Φ+⟩)": str(e91_result["sifted_length"]),
             },
             {
                 "Metric": "Measured QBER (%)",
-                "BB84 (Prepare & Measure)": round(report["qber"] * 100.0, 2),
-                "E91 (Entangled |Φ+⟩)": round(e91_result["qber"] * 100.0, 2),
+                "BB84 (Prepare & Measure)": f"{report['qber'] * 100.0:.2f}",
+                "E91 (Entangled |Φ+⟩)": f"{e91_result['qber'] * 100.0:.2f}",
             },
             {
                 "Metric": "Final / Est. Secret Bits",
-                "BB84 (Prepare & Measure)": len(final_key),
-                "E91 (Entangled |Φ+⟩)": e91_result["est_secret_bits"],
+                "BB84 (Prepare & Measure)": str(len(final_key)),
+                "E91 (Entangled |Φ+⟩)": str(e91_result["est_secret_bits"]),
             },
             {
                 "Metric": "Eavesdropping / Abort Status",
@@ -1420,19 +1471,15 @@ with tab_walkthrough:
     insp_eve_bit = eve_bits[insp_idx]
     insp_bob_bit = bob_results[insp_idx]
 
-    alice_insp_qc = encode_message([insp_bit], [insp_basis])[0]
-    bob_insp_qc = alice_insp_qc.copy()
-    if insp_bob_basis == "X":
-        bob_insp_qc.h(0)
-    bob_insp_qc.measure_all()
+    alice_diagram, bob_diagram = format_circuit_diagram(insp_bit, insp_basis, insp_bob_basis)
 
     vis_left, vis_right = st.columns([1.2, 1])
     with vis_left:
         st.markdown("**Alice Preparation Circuit (`alice.py`)**")
-        st.code(alice_insp_qc.draw(output="text"), language="text")
+        st.code(alice_diagram, language="text")
 
         st.markdown(f"**Bob Measurement Circuit (Basis `{insp_bob_basis}`)**")
-        st.code(bob_insp_qc.draw(output="text"), language="text")
+        st.code(bob_diagram, language="text")
 
         eve_summary = (
             f"{insp_eve_basis} / {insp_eve_bit}"
