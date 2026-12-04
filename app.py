@@ -9,6 +9,7 @@ import warnings
 import plotly.graph_objects as go
 import streamlit as st
 
+import db
 from alice import encode_message
 from analysis import analyze_qber
 from bob import measure_message
@@ -22,7 +23,8 @@ st.set_page_config(
     layout="wide",
 )
 
-# Load configuration early so auth & simulation defaults are available
+# Initialize SQLite database and load configuration early
+db.init_db()
 config = load_config()
 sim_defaults = config.get("simulation", {})
 auth_defaults = config.get("auth", {})
@@ -44,6 +46,10 @@ def get_valid_users() -> dict:
 
 def verify_credentials(username: str, password: str) -> bool:
     clean_user = username.strip().lower()
+    if not clean_user:
+        return False
+    if db.authenticate_operator(clean_user, password):
+        return True
     users = get_valid_users()
     expected = users.get(clean_user)
     if expected is None:
@@ -73,22 +79,42 @@ def render_login_screen() -> None:
     with center_col:
         st.title("BB84 QKD Operator Portal")
         st.caption(
-            "Quantum Key Distribution Simulation Suite — Authenticate to access "
-            "channel controls, QBER sweeps, and encrypted transmission demos."
+            "Quantum Key Distribution Simulation Suite — Authenticate or register an "
+            "operator account to access channel controls, QBER sweeps, and encrypted demos."
         )
 
-        with st.form("login_form", clear_on_submit=False):
-            username = st.text_input("Operator ID", placeholder="e.g. alice")
-            password = st.text_input("Access Key", type="password", placeholder="••••••••")
-            submitted = st.form_submit_button("Sign In", type="primary", width="stretch")
+        auth_tab1, auth_tab2 = st.tabs(["Sign In", "Create Account"])
 
-            if submitted:
-                if verify_credentials(username, password):
-                    st.session_state.authenticated = True
-                    st.session_state.operator_name = username.strip() or "Operator"
-                    st.rerun()
-                else:
-                    st.error("Invalid Operator ID or Access Key.")
+        with auth_tab1:
+            with st.form("login_form", clear_on_submit=False):
+                username = st.text_input("Operator ID", placeholder="e.g. alice")
+                password = st.text_input("Access Key", type="password", placeholder="••••••••")
+                submitted = st.form_submit_button("Sign In", type="primary", width="stretch")
+
+                if submitted:
+                    if verify_credentials(username, password):
+                        st.session_state.authenticated = True
+                        st.session_state.operator_name = username.strip() or "Operator"
+                        st.rerun()
+                    else:
+                        st.error("Invalid Operator ID or Access Key.")
+
+        with auth_tab2:
+            with st.form("register_form", clear_on_submit=True):
+                new_username = st.text_input("New Operator ID", placeholder="e.g. bob")
+                new_password = st.text_input(
+                    "New Access Key (min 6 characters)",
+                    type="password",
+                    placeholder="••••••••",
+                )
+                reg_submitted = st.form_submit_button("Create Account", width="stretch")
+
+                if reg_submitted:
+                    created, message = db.register_operator(new_username, new_password)
+                    if created:
+                        st.success(message)
+                    else:
+                        st.error(message)
 
         st.divider()
         if st.button("Quick Demo Access (Skip Credentials)", width="stretch"):
@@ -96,7 +122,7 @@ def render_login_screen() -> None:
             st.session_state.operator_name = "Demo Presenter"
             st.rerun()
 
-        st.caption("Default demo credentials: `alice` / `bb84qkd`")
+        st.caption("Default demo credentials: `alice` / `bb84qkd` — or register a new user above.")
 
 
 if not st.session_state.authenticated:
@@ -1188,19 +1214,37 @@ with tab_sim:
 
     st.code(f"Amplified Shared Key: {key_display}", language="text")
 
-    rep_col1, rep_col2, _ = st.columns([1.3, 1.3, 2.4])
+    rep_col1, rep_col2, rep_col3, _ = st.columns([1.2, 1.2, 1.1, 1.5])
     rep_col1.download_button(
-        label="Download Security Audit (Markdown)",
+        label="Download Audit (Markdown)",
         data=audit_md,
         file_name=f"qkd_audit_{int(distance_km)}km_seed_{int(seed_input)}.md",
         mime="text/markdown",
     )
     rep_col2.download_button(
-        label="Download Audit Snapshot (JSON)",
+        label="Download Audit (JSON)",
         data=audit_json,
         file_name=f"qkd_audit_{int(distance_km)}km_seed_{int(seed_input)}.json",
         mime="application/json",
     )
+    if rep_col3.button("Save Run to History", width="stretch"):
+        db.save_audit_run(
+            operator_name=st.session_state.operator_name,
+            created_utc=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            distance_km=distance_km,
+            qber_pct=report["qber"] * 100.0,
+            secret_bits=len(final_key),
+            status="ABORTED" if report["eavesdropping_suspected"] else "ESTABLISHED",
+            audit_md=audit_md,
+        )
+        st.toast("Saved simulation run to database.")
+
+    with st.expander("Saved Audit Run History (SQLite)", expanded=False):
+        saved_runs = db.list_recent_runs(st.session_state.operator_name)
+        if saved_runs:
+            st.dataframe(saved_runs, width="stretch", hide_index=True)
+        else:
+            st.caption("No saved runs in the database yet for this operator.")
 
     if e91_compare_enabled:
         st.divider()
